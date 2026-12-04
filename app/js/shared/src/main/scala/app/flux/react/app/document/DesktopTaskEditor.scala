@@ -356,11 +356,17 @@ private[document] final class DesktopTaskEditor(implicit
       }
     }
 
+    /** Sets the given clipboard data. A null or empty value means that MIME type is omitted. */
     private def setNavigatorClipboardData(htmlText: String, plainText: String): Unit = {
-      if (htmlText.nonEmpty || plainText.nonEmpty) {
+      def hasData(s: String): Boolean = s != null && s.nonEmpty
+      if (hasData(htmlText) || hasData(plainText)) {
         val dt = new ClipboardPolyfill.DT()
-        dt.setData("text/html", htmlText)
-        dt.setData("text/plain", plainText)
+        if (hasData(htmlText)) {
+          dt.setData("text/html", htmlText)
+        }
+        if (hasData(plainText)) {
+          dt.setData("text/plain", plainText)
+        }
         ClipboardPolyfill.write(dt)
       }
     }
@@ -650,7 +656,9 @@ private[document] final class DesktopTaskEditor(implicit
                 event.preventDefault()
                 val markdown =
                   convertToMarkdown(document.tasksIn(selection.includeChildren().includeFullTasks()))
-                setNavigatorClipboardData(htmlText = markdown, plainText = markdown)
+                // Only set plain text: Markdown is plain text, and an HTML version would make rich-text paste
+                // targets collapse the newlines
+                setNavigatorClipboardData(htmlText = null, plainText = markdown)
                 Callback.empty
 
               // Italic
