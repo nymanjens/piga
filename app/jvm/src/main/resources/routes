@@ -17,6 +17,15 @@ POST /scalajsapi/*path                 hydro.controllers.InternalApi.scalaJsApiP
 GET  /scalajsapi/*path                 hydro.controllers.InternalApi.scalaJsApiGet(path: String)
 GET  /websocket/hydropush/:updateToken/  hydro.controllers.InternalApi.hydroPushSocketWebsocket(updateToken)
 
+# Mobile JSON API (v1)
+POST /api/v1/auth/login                app.controllers.JsonApi.login
+POST /api/v1/auth/refresh              app.controllers.JsonApi.refresh
+GET  /api/v1/auth/me                   app.controllers.JsonApi.me
+GET  /api/v1/sync/full                 app.controllers.JsonApi.syncFull
+GET  /api/v1/sync/changes              app.controllers.JsonApi.syncChanges(since: Option[String])
+POST /api/v1/sync/modifications        app.controllers.JsonApi.syncModifications
+GET  /api/v1/ws/push/:updateToken/     app.controllers.JsonApi.pushWebsocket(updateToken: String)
+
 # External API
 GET  /externalapi/healthcheck/         hydro.controllers.StandardActions.healthCheck
 GET  /externalapi/dbschema/:appSecret/  hydro.controllers.StandardActions.databaseSchema(appSecret)
