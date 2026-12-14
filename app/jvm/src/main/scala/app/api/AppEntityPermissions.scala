@@ -20,8 +20,8 @@ final class AppEntityPermissions @Inject() (implicit
     entityAccess: JvmEntityAccess
 ) extends EntityPermissions {
 
-  // Initialize documentToOwners lazily, mainly to avoid test startup issues
-  @volatile private var _documentToOwners: ImmutableMultimap[Long, Long] = _
+  // Initialize ownershipState lazily, mainly to avoid test startup issues
+  @volatile private var _ownershipState: OwnershipState = _
 
   entityAccess.entityModificationPublisher.subscribe(EntityModificationSubscriber)
 
@@ -58,20 +58,30 @@ final class AppEntityPermissions @Inject() (implicit
 
       case DocumentPermissionAndPlacement.Type =>
         modification match {
-          case EntityModification.Add(
-                uncastEntity
-              ) => // Adding a permission is only allowed if the document has no owners
+          case EntityModification.Add(uncastEntity) =>
             val e = uncastEntity.asInstanceOf[DocumentPermissionAndPlacement]
-            require(
-              documentToOwners.get(e.documentId).isEmpty,
-              s"$user is trying to add an additional owner to a document (id = ${e.documentId}) that is already " +
-                s"owned by userId = ${documentToOwners.get(e.documentId)}",
-            )
-            require(
-              e.userId == user.id,
-              s"$user is trying to add an owner (userId = ${e.userId}) to a document (id = ${e.documentId}) that is " +
-                s"not themselves",
-            )
+            val state = ownershipState
+            val existingOwners = state.documentToOwners.get(e.documentId)
+            if (existingOwners.isEmpty) {
+              // When creating a new document, only allow adding yourself as owner
+              require(
+                e.userId == user.id,
+                s"$user is trying to add an owner (userId = ${e.userId}) to a document (id = ${e.documentId}) that is " +
+                  s"not themselves",
+              )
+            } else {
+              // When sharing an existing document, only existing owners may add another owner
+              require(
+                existingOwners.contains(user.id),
+                s"$user is trying to add an additional owner (userId = ${e.userId}) to a document (id = ${e.documentId}) " +
+                  s"that they don't own (owned by userId = $existingOwners)",
+              )
+              require(
+                !existingOwners.contains(e.userId) || state.permissionIdToDocumentId.contains(e.id),
+                s"$user is trying to add a duplicate owner (userId = ${e.userId}) to a document (id = ${e.documentId}) " +
+                  s"that is already owned by them",
+              )
+            }
 
           case EntityModification.Update(uncastEntity) =>
             val e = uncastEntity.asInstanceOf[DocumentPermissionAndPlacement]
@@ -85,8 +95,18 @@ final class AppEntityPermissions @Inject() (implicit
                 s"(id = ${e.documentId}) that is not themselves",
             )
 
-          case EntityModification.Remove(_) =>
-          // Removal by ID is expensive to check and requires the ID, which is very hard to guess
+          case EntityModification.Remove(entityId) =>
+            val state = ownershipState
+            state.permissionIdToDocumentId.get(entityId) match {
+              case Some(documentId) =>
+                require(
+                  state.documentToOwners.containsEntry(documentId, user.id),
+                  s"$user is trying to remove a permission (id = $entityId) for a document (id = $documentId) " +
+                    s"that they don't own",
+                )
+              case None =>
+              // Already removed (idempotent retry)
+            }
         }
 
       case _ => // Do nothing
@@ -107,22 +127,34 @@ final class AppEntityPermissions @Inject() (implicit
   }
 
   // **************** Private helper methods **************** //
-  private def documentToOwners: ImmutableMultimap[Long, Long] = {
-    if (_documentToOwners == null) {
-      recalculateDocumentToOwners()
+  private def ownershipState: OwnershipState = {
+    if (_ownershipState == null) {
+      recalculateOwnershipState()
     }
-    _documentToOwners
+    _ownershipState
   }
 
-  private def recalculateDocumentToOwners(): Unit = {
-    val resultBuilder = ImmutableMultimap.builder[Long, Long]()
+  private def documentToOwners: ImmutableMultimap[Long, Long] = ownershipState.documentToOwners
+
+  private def recalculateOwnershipState(): Unit = {
+    val ownersBuilder = ImmutableMultimap.builder[Long, Long]()
+    val permToDocBuilder = Map.newBuilder[Long, Long]
 
     for (permission <- entityAccess.newQuerySync[DocumentPermissionAndPlacement]().data()) {
-      resultBuilder.put(permission.documentId, permission.userId)
+      ownersBuilder.put(permission.documentId, permission.userId)
+      permToDocBuilder += (permission.id -> permission.documentId)
     }
 
-    _documentToOwners = resultBuilder.build
+    _ownershipState = OwnershipState(
+      documentToOwners = ownersBuilder.build,
+      permissionIdToDocumentId = permToDocBuilder.result(),
+    )
   }
+
+  private case class OwnershipState(
+      documentToOwners: ImmutableMultimap[Long, Long],
+      permissionIdToDocumentId: Map[Long, Long],
+  )
 
   private object EntityModificationSubscriber extends Subscriber[EntityModificationsWithToken] {
     override def onSubscribe(s: Subscription): Unit = {
@@ -131,7 +163,7 @@ final class AppEntityPermissions @Inject() (implicit
     override def onNext(t: EntityModificationsWithToken): Unit = {
       for (modification <- t.modifications) {
         modification.entityType match {
-          case DocumentPermissionAndPlacement.Type => recalculateDocumentToOwners()
+          case DocumentPermissionAndPlacement.Type => recalculateOwnershipState()
           case _                                   => // Do nothing
         }
       }

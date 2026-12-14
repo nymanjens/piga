@@ -94,8 +94,12 @@ table.table-bordered {
 
 /****** DocumentAdministration ******/
 .table-documents {
+  td {
+    vertical-align: middle;
+  }
   form {
     display: flex;
+    align-items: center;
     input {
       flex: 2;
       border: none;
@@ -106,6 +110,48 @@ table.table-bordered {
     button {
       margin-left: 10px;
     }
+  }
+  td.shared-with {
+    overflow: visible;
+    white-space: normal;
+    max-width: none;
+
+    .shared-with-container {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+
+    .shared-user-badge {
+      display: inline-flex;
+      align-items: center;
+      font-size: 13px;
+      font-weight: normal;
+      line-height: 1.5;
+      padding: 5px 8px;
+      margin: 2px 6px 2px 0;
+      border-radius: 3px;
+
+      .remove-shared-user {
+        color: #fff;
+        margin-left: 6px;
+        padding: 0 2px;
+        opacity: 0.75;
+        text-decoration: none;
+
+        &:hover {
+          opacity: 1;
+        }
+      }
+    }
+
+    .add-shared-user-dropdown {
+      margin: 2px 6px 2px 0;
+    }
+  }
+  td.actions-column {
+    width: 1%;
+    white-space: nowrap;
   }
 }
 

@@ -41,8 +41,10 @@ object UserDocument {
     val documentEntityMap = uniqueIndex(documentEntities)(_.id)
 
     val unsortedResult =
-      for (permissionAndPlacement <- permissionAndPlacements) yield {
-        val documentEntity = documentEntityMap(permissionAndPlacement.documentId)
+      for {
+        permissionAndPlacement <- permissionAndPlacements
+        documentEntity <- documentEntityMap.get(permissionAndPlacement.documentId)
+      } yield {
         UserDocument(
           documentId = documentEntity.id,
           name = documentEntity.name,

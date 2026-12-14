@@ -8,6 +8,7 @@ import hydro.common.I18n
 import hydro.common.time.Clock
 import hydro.flux.action.Dispatcher
 import hydro.flux.react.uielements.PageHeader
+import hydro.flux.stores.UserStore
 import hydro.models.access.JsEntityAccess
 import app.flux.stores.GlobalMessagesStore
 
@@ -21,6 +22,7 @@ final class Module(implicit
     documentStoreFactory: DocumentStoreFactory,
     documentSelectionStore: DocumentSelectionStore,
     allDocumentsStore: AllDocumentsStore,
+    userStore: UserStore,
     pageHeader: PageHeader,
 ) {
 

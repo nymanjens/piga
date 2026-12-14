@@ -6,6 +6,8 @@ import app.api.ScalaJsApiClient
 import app.common.document.UserDocument
 import app.flux.action.AppActions.AddEmptyDocument
 import app.flux.action.AppActions.RemoveDocument
+import app.flux.action.AppActions.ShareDocument
+import app.flux.action.AppActions.UnshareDocument
 import app.flux.action.AppActions.UpdateDocuments
 import app.flux.stores.document.AllDocumentsStore.State
 import app.models.access.ModelFields
@@ -110,6 +112,57 @@ final class AllDocumentsStore(implicit
 
         entityAccess.persistModifications(EntityModification.createRemove(permissionAndPlacement))
       }
+
+    case ShareDocument(document, userToShareWith) =>
+      async {
+        val existingPermissions = await(
+          entityAccess
+            .newQuery[DocumentPermissionAndPlacement]()
+            .filter(ModelFields.DocumentPermissionAndPlacement.documentId === document.documentId)
+            .filter(ModelFields.DocumentPermissionAndPlacement.userId === userToShareWith.id)
+            .data()
+        )
+        if (existingPermissions.isEmpty) {
+          val targetUserPermissions = await(
+            entityAccess
+              .newQuery[DocumentPermissionAndPlacement]()
+              .filter(ModelFields.DocumentPermissionAndPlacement.userId === userToShareWith.id)
+              .data()
+          )
+          val greatestOrderToken =
+            if (targetUserPermissions.nonEmpty) Some(targetUserPermissions.map(_.orderToken).max) else None
+
+          await(
+            entityAccess.persistModifications(
+              EntityModification.createAddWithRandomId(
+                DocumentPermissionAndPlacement(
+                  documentId = document.documentId,
+                  userId = userToShareWith.id,
+                  orderToken = OrderToken.middleBetween(greatestOrderToken, None),
+                )
+              )
+            )
+          )
+        }
+      }
+
+    case UnshareDocument(document, userToUnshareWith) =>
+      async {
+        val existingPermissions = await(
+          entityAccess
+            .newQuery[DocumentPermissionAndPlacement]()
+            .filter(ModelFields.DocumentPermissionAndPlacement.documentId === document.documentId)
+            .filter(ModelFields.DocumentPermissionAndPlacement.userId === userToUnshareWith.id)
+            .data()
+        )
+        if (existingPermissions.nonEmpty) {
+          await(
+            entityAccess.persistModifications(
+              existingPermissions.map(EntityModification.createRemove(_))
+            )
+          )
+        }
+      }
   }
 
   StateOptionStore.register(() => AllDocumentsStore.this.invokeStateUpdateListeners())
@@ -118,6 +171,8 @@ final class AllDocumentsStore(implicit
     case None    => State(allDocuments = getInitialDataResponse.allAccessibleDocuments)
     case Some(s) => s
   }
+
+  private[document] def stateFuture: Future[State] = StateOptionStore.stateFuture
 
   private def fetchPermissionAndPlacement(
       userDocument: UserDocument
@@ -134,7 +189,28 @@ final class AllDocumentsStore(implicit
 
     override protected def calculateState(): Future[State] = async {
       val allDocuments = await(UserDocument.fetchAllForUser())
-      State(allDocuments = allDocuments)
+      val allPermissionsForAccessibleDocs =
+        if (allDocuments.isEmpty) {
+          Seq()
+        } else {
+          await(
+            entityAccess
+              .newQuery[DocumentPermissionAndPlacement]()
+              .filter(
+                ModelFields.DocumentPermissionAndPlacement.documentId isAnyOf allDocuments.map(_.documentId)
+              )
+              .data()
+          )
+        }
+      val documentIdToSharedWithUserIds: Map[Long, Set[Long]] =
+        allPermissionsForAccessibleDocs
+          .filter(_.userId != user.id)
+          .groupBy(_.documentId)
+          .map { case (docId, perms) => docId -> perms.map(_.userId).toSet }
+      State(
+        allDocuments = allDocuments,
+        maybeDocumentIdToSharedWithUserIds = Some(documentIdToSharedWithUserIds),
+      )
     }
 
     override protected def modificationImpactsState(
@@ -148,5 +224,8 @@ final class AllDocumentsStore(implicit
 }
 
 object AllDocumentsStore {
-  case class State(allDocuments: Seq[UserDocument])
+  case class State(
+      allDocuments: Seq[UserDocument],
+      maybeDocumentIdToSharedWithUserIds: Option[Map[Long, Set[Long]]] = None,
+  )
 }

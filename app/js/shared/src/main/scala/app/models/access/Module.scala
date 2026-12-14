@@ -5,7 +5,6 @@ import app.api.ScalaJsApiClient
 import app.models.document.DocumentEntity
 import app.models.document.DocumentPermissionAndPlacement
 import app.models.document.TaskEntity
-import app.models.modification.EntityTypes
 import app.models.user.User
 import hydro.common.time.Clock
 import hydro.models.access.EntitySyncLogic
@@ -26,7 +25,7 @@ final class Module(implicit
 ) {
 
   implicit private val secondaryIndexFunction = Module.secondaryIndexFunction
-  implicit private val entitySyncLogic = new EntitySyncLogic.FullySynced(EntityTypes.all)
+  implicit private val entitySyncLogic: EntitySyncLogic = new AppEntitySyncLogic
 
   implicit val hydroPushSocketClientFactory: HydroPushSocketClientFactory =
     new HydroPushSocketClientFactory()

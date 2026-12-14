@@ -82,6 +82,10 @@ final class GlobalMessagesStore(implicit
       else i18n("app.successfully-updated-documents")
     case RemoveDocument(document) =>
       i18n("app.successfully-removed-document")
+    case ShareDocument(document, userToShareWith) =>
+      i18n("app.successfully-shared-document", document.name, userToShareWith.name)
+    case UnshareDocument(document, userToUnshareWith) =>
+      i18n("app.successfully-unshared-document", document.name, userToUnshareWith.name)
     // **************** User-related actions **************** //
     case UpsertUser(userPrototype)
         if userPrototype.id.isDefined && userPrototype.plainTextPassword.isDefined =>
