@@ -125,7 +125,7 @@ final class JsonApi @Inject() (implicit
   }
 
   // **************** Sync endpoints **************** //
-  def syncFull: Action[AnyContent] = MobileTokenAuth.jsonApiAction { implicit user => implicit _ =>
+  def syncFull: Action[AnyContent] = MobileTokenAuth.jsonApiAction { implicit user => implicit request =>
     // Capture nextUpdateToken BEFORE querying entities so concurrent edits are never missed;
     // all modifications are idempotent on replay.
     val nextUpdateToken = toUpdateToken(clock.nowInstant)
@@ -155,7 +155,7 @@ final class JsonApi @Inject() (implicit
   }
 
   def syncChanges(since: Option[String]): Action[AnyContent] = MobileTokenAuth.jsonApiAction {
-    implicit user => implicit _ =>
+    implicit user => implicit request =>
       since match {
         case None =>
           MobileTokenAuth.errorJsonResult(
