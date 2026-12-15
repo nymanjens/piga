@@ -282,8 +282,14 @@ private[document] final class DesktopTaskEditor(implicit
                 ),
                 VdomAttr("num") := taskIndex,
                 renderedTags.map(_.span).toVdomArray,
-                if (task.contentString.isEmpty && maybeAmountCollapsed.isEmpty) <.br
-                else task.content.toVdomNode,
+                if (task.contentString.isEmpty) {
+                  if (maybeAmountCollapsed.isEmpty) <.br
+                  // Wrap <br> in an inline-block span so it does not push the li:after {+ N} suffix onto a
+                  // second line, while still providing a caret target for up/down arrow navigation.
+                  else <.span(^.className := "empty-collapsed-task-caret", <.br)
+                } else {
+                  task.content.toVdomNode
+                },
               ) +: {
                 if (styleStrings.nonEmpty) {
                   Seq(<.styleTag(^.key := s"listyle-$taskIndex", styleStrings.mkString("\n")))
@@ -1892,39 +1898,11 @@ private[document] final class DesktopTaskEditor(implicit
         }
       }
 
-      def findCursorInDom(cursor: IndexedCursor)(func: (dom.raw.Node, Int) => Unit): Unit = {
-        val taskElement = getTaskElement(cursor)
-        def isTagNode(node: dom.raw.Node): Boolean =
-          DomNodeUtils.asElement(node).exists(_.classList.contains("tag"))
-
-        val nodes = walkDepthFirstPreOrder(taskElement).filterNot(n => isTagNode(n.node))
-
-        val matchingNode = nodes.find { case NodeWithOffset(node, offsetSoFar, offsetAtEnd) =>
-          node.nodeType == dom.raw.Node.TEXT_NODE &&
-            offsetSoFar <= cursor.offsetInTask && cursor.offsetInTask <= offsetAtEnd
-        } orElse nodes.find { case NodeWithOffset(node, offsetSoFar, offsetAtEnd) =>
-          offsetSoFar <= cursor.offsetInTask && cursor.offsetInTask <= offsetAtEnd
-        }
-
-        matchingNode match {
-          case Some(NodeWithOffset(node, offsetSoFar, _)) =>
-            if (node == taskElement) {
-              val tagCount = DomNodeUtils.children(taskElement).count(isTagNode)
-              func(node, tagCount + cursor.offsetInTask - offsetSoFar)
-            } else {
-              func(node, cursor.offsetInTask - offsetSoFar)
-            }
-          case None =>
-            val tagCount = DomNodeUtils.children(taskElement).count(isTagNode)
-            func(taskElement, tagCount)
-        }
-      }
-
       val start = mapToNonCollapsedCursor(selection.start)
       val end = mapToNonCollapsedCursor(selection.end)
       val resultRange = dom.document.createRange()
-      findCursorInDom(start)(resultRange.setStart)
-      findCursorInDom(end)(resultRange.setEnd)
+      findCursorInDom(getTaskElement(start), start.offsetInTask)(resultRange.setStart)
+      findCursorInDom(getTaskElement(end), end.offsetInTask)(resultRange.setEnd)
 
       val windowSelection = dom.window.getSelection()
       windowSelection.removeAllRanges()
@@ -1960,6 +1938,36 @@ private[document] final class DesktopTaskEditor(implicit
   }
 
   // **************** Helper classes and methods **************** //
+  @visibleForTesting private[document] def findCursorInDom(
+      taskElement: dom.raw.Element,
+      offsetInTask: Int,
+  )(func: (dom.raw.Node, Int) => Unit): Unit = {
+    def isTagNode(node: dom.raw.Node): Boolean =
+      DomNodeUtils.asElement(node).exists(_.classList.contains("tag"))
+
+    val nodes = walkDepthFirstPreOrder(taskElement).filterNot(n => isTagNode(n.node))
+
+    val matchingNode = nodes.find { case NodeWithOffset(node, offsetSoFar, offsetAtEnd) =>
+      node.nodeType == dom.raw.Node.TEXT_NODE &&
+        offsetSoFar <= offsetInTask && offsetInTask <= offsetAtEnd
+    } orElse nodes.find { case NodeWithOffset(node, offsetSoFar, offsetAtEnd) =>
+      offsetSoFar <= offsetInTask && offsetInTask <= offsetAtEnd
+    }
+
+    matchingNode match {
+      case Some(NodeWithOffset(node, offsetSoFar, _)) =>
+        if (node == taskElement) {
+          val tagCount = DomNodeUtils.children(taskElement).count(isTagNode)
+          func(node, tagCount + offsetInTask - offsetSoFar)
+        } else {
+          func(node, offsetInTask - offsetSoFar)
+        }
+      case None =>
+        val tagCount = DomNodeUtils.children(taskElement).count(isTagNode)
+        func(taskElement, tagCount)
+    }
+  }
+
   @visibleForTesting private[document] def convertToMarkdown(tasks: Seq[Task]): String = {
     if (tasks.size == 1) {
       getOnlyElement(tasks).content.toMarkdown

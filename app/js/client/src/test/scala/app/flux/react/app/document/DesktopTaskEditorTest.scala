@@ -2,10 +2,15 @@ package app.flux.react.app.document
 
 import app.common.testing.JsTestObjects._
 import app.common.testing.TestObjects._
+import app.flux.stores.document.DocumentStore
+import app.models.document.Document
 import app.models.document.Document.IndexedCursor
 import app.models.document.Document.IndexedSelection
 import app.models.document.TextWithMarkup
 import app.models.document.TextWithMarkup.Formatting
+import hydro.common.DomNodeUtils
+import japgolly.scalajs.react.ReactDOMServer
+import org.scalajs.dom
 import utest._
 
 import scala.collection.immutable.Seq
@@ -13,7 +18,8 @@ import scala.collection.immutable.Seq
 object DesktopTaskEditorTest extends TestSuite {
 
   override def tests = TestSuite {
-    val editor = (new Module).desktopTaskEditor
+    val testModule = new Module
+    val editor = testModule.desktopTaskEditor
 
     "convertToMarkdown" - {
       "single task" - {
@@ -514,6 +520,119 @@ object DesktopTaskEditorTest extends TestSuite {
             <li piga="true">c</li>
           </ul>
         """))
+      }
+    }
+
+    "collapsed task rendering and findCursorInDom" - {
+      def renderEditorDom(document: Document): dom.raw.Element = {
+        implicit val entityAccess = testModule.fakeEntityAccess
+        implicit val clock = testModule.fakeClock
+        implicit val router = testModule.fakeRouterContext
+        val documentStore = new DocumentStore(document)
+        val container = dom.document.createElement("div")
+        container.innerHTML = ReactDOMServer.renderToStaticMarkup(editor(documentStore))
+        container
+      }
+
+      case class DomCursor(node: dom.raw.Node, offset: Int)
+      def findCursor(taskElement: dom.raw.Element, offsetInTask: Int): DomCursor = {
+        var result: DomCursor = null
+        editor.findCursorInDom(taskElement, offsetInTask) { (node, offset) =>
+          result = DomCursor(node, offset)
+        }
+        result
+      }
+
+      def childTagNames(element: dom.raw.Element): Seq[String] =
+        DomNodeUtils.children(element).map(n => DomNodeUtils.asElement(n).map(_.tagName).getOrElse("TEXT"))
+
+      "empty collapsed task with tag renders inline-block <br> wrapper before li:after suffix" - {
+        val document = newDocument(
+          newTask("A", orderToken = orderTokenA, indentation = 1, delayedUntil = None, tags = Seq()),
+          newTask(
+            "",
+            orderToken = orderTokenB,
+            indentation = 1,
+            collapsed = true,
+            delayedUntil = None,
+            tags = Seq("tag"),
+          ),
+          newTask("child 1", orderToken = orderTokenC, indentation = 2, delayedUntil = None, tags = Seq()),
+          newTask("child 2", orderToken = orderTokenD, indentation = 2, delayedUntil = None, tags = Seq()),
+          newTask("B", orderToken = orderTokenE, indentation = 1, delayedUntil = None, tags = Seq()),
+        )
+        val domRoot = renderEditorDom(document)
+
+        val li = domRoot.querySelector("#teli-1")
+        val childNodes = DomNodeUtils.children(li)
+        childTagNames(li) ==> Seq("SPAN", "SPAN")
+        DomNodeUtils.asElement(childNodes(0)).get.classList.contains("tag") ==> true
+        val caretSpan = DomNodeUtils.asElement(childNodes(1)).get
+        caretSpan.classList.contains("empty-collapsed-task-caret") ==> true
+        childTagNames(caretSpan) ==> Seq("BR")
+
+        // renderToStaticMarkup HTML-escapes quotes inside <style>, which innerHTML preserves as raw text
+        val stylesText =
+          (0 until domRoot.querySelectorAll("style").length)
+            .map(domRoot.querySelectorAll("style").item(_).textContent)
+            .mkString("\n")
+            .replace("&quot;", "\"")
+        assert(stylesText.contains("""#tag-1-0:after {content: "tag";}"""))
+        assert(stylesText.contains("""#teli-1:after {content: "  {+ 2}";}"""))
+
+        findCursor(li, offsetInTask = 0) ==> DomCursor(li, 1)
+      }
+
+      "empty collapsed task without tag renders inline-block <br> wrapper" - {
+        val document = newDocument(
+          newTask("A", orderToken = orderTokenA, indentation = 1, delayedUntil = None, tags = Seq()),
+          newTask(
+            "",
+            orderToken = orderTokenB,
+            indentation = 1,
+            collapsed = true,
+            delayedUntil = None,
+            tags = Seq(),
+          ),
+          newTask("child 1", orderToken = orderTokenC, indentation = 2, delayedUntil = None, tags = Seq()),
+          newTask("B", orderToken = orderTokenD, indentation = 1, delayedUntil = None, tags = Seq()),
+        )
+        val domRoot = renderEditorDom(document)
+
+        val li = domRoot.querySelector("#teli-1")
+        val childNodes = DomNodeUtils.children(li)
+        childTagNames(li) ==> Seq("SPAN")
+        val caretSpan = DomNodeUtils.asElement(childNodes(0)).get
+        caretSpan.classList.contains("empty-collapsed-task-caret") ==> true
+        childTagNames(caretSpan) ==> Seq("BR")
+
+        findCursor(li, offsetInTask = 0) ==> DomCursor(li, 0)
+      }
+
+      "non-empty collapsed task with tag renders text without caret wrapper" - {
+        val document = newDocument(
+          newTask("A", orderToken = orderTokenA, indentation = 1, delayedUntil = None, tags = Seq()),
+          newTask(
+            "Hello",
+            orderToken = orderTokenB,
+            indentation = 1,
+            collapsed = true,
+            delayedUntil = None,
+            tags = Seq("tag"),
+          ),
+          newTask("child 1", orderToken = orderTokenC, indentation = 2, delayedUntil = None, tags = Seq()),
+          newTask("B", orderToken = orderTokenD, indentation = 1, delayedUntil = None, tags = Seq()),
+        )
+        val domRoot = renderEditorDom(document)
+
+        val li = domRoot.querySelector("#teli-1")
+        val childNodes = DomNodeUtils.children(li)
+        childTagNames(li) ==> Seq("SPAN", "TEXT")
+        DomNodeUtils.asElement(childNodes(0)).get.classList.contains("tag") ==> true
+        childNodes(1).nodeValue ==> "Hello"
+
+        findCursor(li, offsetInTask = 0) ==> DomCursor(childNodes(1), 0)
+        findCursor(li, offsetInTask = 5) ==> DomCursor(childNodes(1), 5)
       }
     }
   }
