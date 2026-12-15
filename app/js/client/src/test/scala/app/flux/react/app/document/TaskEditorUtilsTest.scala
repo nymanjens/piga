@@ -1,7 +1,10 @@
 package app.flux.react.app.document
 
 import app.common.testing.JsTestObjects._
+import app.common.testing.TestObjects._
 import app.flux.react.app.document.TaskEditorUtils.TaskInSeq
+import app.models.document.Document.IndexedCursor
+import app.models.document.Document.IndexedSelection
 import utest._
 
 import scala.collection.immutable.Seq
@@ -34,6 +37,69 @@ object TaskEditorUtilsTest extends TestSuite {
           TaskInSeq(task2, index = 1, maybeAmountCollapsed = Some(1), isRoot = true, isLeaf = false),
           TaskInSeq(task4, index = 3, maybeAmountCollapsed = None, isRoot = true, isLeaf = true),
         )
+      }
+    }
+
+    "indicesToDelete" - {
+      "empty task without tags does not delete children" - {
+        implicit val document = newDocument(
+          newTask("", orderToken = orderTokenA, indentation = 0, delayedUntil = None, tags = Seq()),
+          newTask("child", orderToken = orderTokenB, indentation = 1, delayedUntil = None, tags = Seq()),
+          newTask("grandchild", orderToken = orderTokenC, indentation = 2, delayedUntil = None, tags = Seq()),
+          newTask("sibling", orderToken = orderTokenD, indentation = 0, delayedUntil = None, tags = Seq()),
+        )
+        TaskEditorUtils.indicesToDelete(IndexedSelection.atStartOfTask(0)) ==> (0 to 0)
+      }
+      "empty task with at least one tag deletes children" - {
+        implicit val document = newDocument(
+          newTask("", orderToken = orderTokenA, indentation = 0, delayedUntil = None, tags = Seq("tag")),
+          newTask("child", orderToken = orderTokenB, indentation = 1, delayedUntil = None, tags = Seq()),
+          newTask("grandchild", orderToken = orderTokenC, indentation = 2, delayedUntil = None, tags = Seq()),
+          newTask("sibling", orderToken = orderTokenD, indentation = 0, delayedUntil = None, tags = Seq()),
+        )
+        TaskEditorUtils.indicesToDelete(IndexedSelection.atStartOfTask(0)) ==> (0 to 2)
+      }
+      "empty collapsed task with tag deletes children" - {
+        implicit val document = newDocument(
+          newTask(
+            "",
+            orderToken = orderTokenA,
+            indentation = 0,
+            collapsed = true,
+            delayedUntil = None,
+            tags = Seq("tag"),
+          ),
+          newTask("child", orderToken = orderTokenB, indentation = 1, delayedUntil = None, tags = Seq()),
+          newTask("sibling", orderToken = orderTokenC, indentation = 0, delayedUntil = None, tags = Seq()),
+        )
+        TaskEditorUtils.indicesToDelete(IndexedSelection.atStartOfTask(0)) ==> (0 to 1)
+      }
+      "empty task with delayedUntil deletes children" - {
+        implicit val document = newDocument(
+          newTask("", orderToken = orderTokenA, indentation = 0, delayedUntil = Some(testDate), tags = Seq()),
+          newTask("child", orderToken = orderTokenB, indentation = 1, delayedUntil = None, tags = Seq()),
+          newTask("sibling", orderToken = orderTokenC, indentation = 0, delayedUntil = None, tags = Seq()),
+        )
+        TaskEditorUtils.indicesToDelete(IndexedSelection.atStartOfTask(0)) ==> (0 to 1)
+      }
+      "non-empty task without tags deletes children" - {
+        implicit val document = newDocument(
+          newTask("parent", orderToken = orderTokenA, indentation = 0, delayedUntil = None, tags = Seq()),
+          newTask("child", orderToken = orderTokenB, indentation = 1, delayedUntil = None, tags = Seq()),
+          newTask("sibling", orderToken = orderTokenC, indentation = 0, delayedUntil = None, tags = Seq()),
+        )
+        TaskEditorUtils.indicesToDelete(IndexedSelection.singleton(IndexedCursor(0, 3))) ==> (0 to 1)
+      }
+      "multi-task selection deletes children" - {
+        implicit val document = newDocument(
+          newTask("first", orderToken = orderTokenA, indentation = 0, delayedUntil = None, tags = Seq()),
+          newTask("", orderToken = orderTokenB, indentation = 0, delayedUntil = None, tags = Seq()),
+          newTask("child", orderToken = orderTokenC, indentation = 1, delayedUntil = None, tags = Seq()),
+          newTask("sibling", orderToken = orderTokenD, indentation = 0, delayedUntil = None, tags = Seq()),
+        )
+        TaskEditorUtils.indicesToDelete(
+          IndexedSelection(IndexedCursor(0, 2), IndexedCursor(1, 0))
+        ) ==> (0 to 2)
       }
     }
   }

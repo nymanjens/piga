@@ -1,5 +1,7 @@
 package app.flux.react.app.document
 
+import app.models.document.Document
+import app.models.document.Document.IndexedSelection
 import app.models.document.Task
 import hydro.flux.react.uielements.Bootstrap.Variant
 import hydro.flux.react.uielements.BootstrapTags
@@ -59,6 +61,25 @@ private[document] object TaskEditorUtils {
   def maybeHideTagName(tag: String): String = {
     if (tag.startsWith("#")) "#"
     else tag
+  }
+
+  /**
+   * Returns the range of task indices to delete for the given selection.
+   *
+   * Normally, deleting a task also deletes its children. However, if the selection is a singleton on a task
+   * with empty content and no tags (including delayed-until), only that task is deleted and its children are
+   * preserved.
+   */
+  def indicesToDelete(selection: IndexedSelection)(implicit document: Document): Range = {
+    val deleteChildren =
+      if (selection.isSingleton) {
+        val task = document.tasks(selection.start.seqIndex)
+        task.content.nonEmpty || task.tags.nonEmpty || task.delayedUntil.isDefined
+      } else {
+        true
+      }
+    if (deleteChildren) selection.includeChildren().seqIndices
+    else selection.seqIndices
   }
 
   private def getOption[T](seq: Seq[T], index: Int): Option[T] =

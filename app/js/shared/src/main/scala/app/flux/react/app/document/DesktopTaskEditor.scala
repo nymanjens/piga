@@ -810,12 +810,7 @@ private[document] final class DesktopTaskEditor(implicit
               // Delete task
               case CharacterKey('d', /*ctrl*/ true, /*shift*/ false, /*alt*/ false, /*meta*/ false) =>
                 event.preventDefault()
-                val currentTaskIsEmpty =
-                  selection.isSingleton && document.tasks(start.seqIndex).content.isEmpty
-                removeTasks(
-                  if (currentTaskIsEmpty) selection.seqIndices
-                  else selection.includeChildren().seqIndices
-                )
+                removeTasks(TaskEditorUtils.indicesToDelete(selection))
 
               // Duplicate task
               case CharacterKey('b', /*ctrl*/ true, /*shift*/ true, /*alt*/ false, /*meta*/ false) =>
