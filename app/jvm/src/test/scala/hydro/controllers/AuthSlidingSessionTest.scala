@@ -7,10 +7,12 @@ import app.common.testing._
 import app.models.access.JvmEntityAccess
 import app.models.user.Users
 import com.google.inject._
+import hydro.common.ValidatingYamlParser
 import hydro.common.testing._
 import hydro.controllers.helpers.AuthenticatedAction
 import org.junit.runner._
 import org.specs2.runner._
+import org.yaml.snakeyaml.constructor.ConstructorException
 import play.api.Configuration
 import play.api.Environment
 import play.api.libs.mailer.Email
@@ -196,6 +198,14 @@ class AuthSlidingSessionTest extends HookedSpecification {
     wetResult.header.status mustEqual OK
     val wetBody = contentAsString(Future.successful(wetResult))
     wetBody must contain("Successfully removed 1 old modifications")
+  }
+
+  "ValidatingYamlParser rejects arbitrary Java class instantiation" in {
+    ValidatingYamlParser.parse("hello", ValidatingYamlParser.ParsableValue.StringValue) mustEqual "hello"
+    ValidatingYamlParser.parse(
+      "!!java.lang.StringBuilder []",
+      ValidatingYamlParser.ParsableValue.StringValue,
+    ) must throwA[ConstructorException]
   }
 
   "Auth.amILoggedIn refreshes session at most once per day and ignores unauthenticated requests" in
