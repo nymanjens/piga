@@ -11,8 +11,10 @@ import boopickle.Default.Unpickle
 import boopickle.Default._
 import app.api.Picklers._
 import app.AppVersion
+import hydro.common.JsLoggingUtils.logFailure
 import hydro.common.Listenable
 import hydro.common.Listenable.WritableListenable
+import hydro.common.SerializingTaskQueue
 import hydro.common.time.Clock
 import hydro.common.websocket.WebsocketClient
 import org.scalajs.dom
@@ -49,6 +51,7 @@ final class HydroPushSocketClientFactory(implicit clock: Clock) {
   ) {
 
     private val firstMessageWasProcessedPromise: Promise[Unit] = Promise()
+    private val incomingMessageQueue: SerializingTaskQueue = SerializingTaskQueue.create()
     private var lastUpdateToken: UpdateToken = updateToken
     private var lastStartToOpenTime: Instant = clock.nowInstant
     private var lastPacketTime: Instant = clock.nowInstant
@@ -87,23 +90,31 @@ final class HydroPushSocketClientFactory(implicit clock: Clock) {
       WebsocketClient.open[ByteBuffer](
         name = name,
         websocketPath = s"websocket/hydropush/$updateToken/",
-        onMessageReceived = bytes =>
-          async {
-            val packet = Unpickle[HydroPushSocketPacket].fromBytes(bytes)
-            packet match {
-              case modificationsWithToken: EntityModificationsWithToken =>
-                await(onMessageReceived(modificationsWithToken))
-                firstMessageWasProcessedPromise.trySuccess((): Unit)
-              case HydroPushSocketPacket.Heartbeat => // Do nothing
-              case HydroPushSocketPacket.VersionCheck(versionString) =>
-                if (versionString != AppVersion.versionString) {
-                  println("  Detected that client version is outdated. Will reload page...")
-                  dom.window.location.reload( /* forcedReload = */ true)
+        onMessageReceived = bytes => {
+          // Update liveness immediately upon receiving any frame (before async processing)
+          lastPacketTime = clock.nowInstant
+          _pushClientsAreOnline.set(true)
+
+          val packet = Unpickle[HydroPushSocketPacket].fromBytes(bytes)
+          packet match {
+            case modificationsWithToken: EntityModificationsWithToken =>
+              logFailure {
+                incomingMessageQueue.schedule {
+                  async {
+                    await(onMessageReceived(modificationsWithToken))
+                    lastUpdateToken = modificationsWithToken.nextUpdateToken
+                    firstMessageWasProcessedPromise.trySuccess((): Unit)
+                  }
                 }
-            }
-            _pushClientsAreOnline.set(true)
-            lastPacketTime = clock.nowInstant
-          },
+              }
+            case HydroPushSocketPacket.Heartbeat => // Do nothing
+            case HydroPushSocketPacket.VersionCheck(versionString) =>
+              if (versionString != AppVersion.versionString) {
+                println("  Detected that client version is outdated. Will reload page...")
+                dom.window.location.reload( /* forcedReload = */ true)
+              }
+          }
+        },
         onClose = () => {
           websocketClient = None
           js.timers.setTimeout(10.seconds)(openWebsocketIfEmpty())
