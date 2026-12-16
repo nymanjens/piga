@@ -154,6 +154,38 @@ object JsEntityAccessImplTest extends TestSuite {
         entityAccess.pendingModifications.modifications ==> Seq()
         await(fakeLocalDatabase.pendingModifications()) ==> Seq()
       }
+
+      "recovers after failed persist (queryBlockingFutures) and throwing listener" - async {
+        // Before localDatabase loads, a failed persist fails queryReflectsModificationsFuture
+        fakeApiClient.setFailPersistWith(Some(new RuntimeException("transient failure")))
+        await(entityAccess.persistModifications(Seq(testModification)).failed)
+
+        // Subsequent queries must NOT hang or fail because of the failed queryBlockingFuture
+        fakeApiClient.setFailPersistWith(None)
+        fakeApiClient.addEntities(testUser)
+        await(entityAccess.newQuery[User]().data()) ==> Seq(testUser)
+
+        // Throwing listener must not leave isCallingListeners wedged
+        var shouldThrow = true
+        val listener = new FakeProxyListener()
+        entityAccess.registerListener(new JsEntityAccess.Listener {
+          override def modificationsAddedOrPendingStateChanged(
+              modifications: Seq[EntityModification]
+          ): Unit = {
+            if (shouldThrow) {
+              shouldThrow = false
+              throw new RuntimeException("listener boom")
+            }
+          }
+        })
+        entityAccess.registerListener(listener)
+
+        await(entityAccess.persistModifications(Seq(testModificationA)).failed)
+
+        // Subsequent persist and listener invocation must succeed
+        await(entityAccess.persistModifications(Seq(testModificationB)))
+        listener.modifications ==> Seq(Seq(testModificationB))
+      }
     }
   }
 

@@ -16,6 +16,7 @@ import scala.collection.immutable.Seq
 import scala.collection.mutable
 import scala.concurrent.Future
 import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
+import scala.util.control.NonFatal
 
 class JsEntityAccessImpl()(implicit
     apiClient: ScalaJsApiClient,
@@ -73,15 +74,11 @@ class JsEntityAccessImpl()(implicit
   override def newQuery[E <: Entity: EntityType](): DbResultSet.Async[E] = {
     DbResultSet.fromExecutor(new DbQueryExecutor.Async[E] {
       override def data(dbQuery: DbQuery[E]) = async {
-        if (queryBlockingFutures.nonEmpty) {
-          await(queryBlockingFutures.last)
-        }
+        await(awaitQueryBlockingFutures())
         await(remoteDatabaseProxy.queryExecutor[E]().data(dbQuery))
       }
       override def count(dbQuery: DbQuery[E]) = async {
-        if (queryBlockingFutures.nonEmpty) {
-          await(queryBlockingFutures.last)
-        }
+        await(awaitQueryBlockingFutures())
         await(remoteDatabaseProxy.queryExecutor[E]().count(dbQuery))
       }
     })
@@ -104,7 +101,7 @@ class JsEntityAccessImpl()(implicit
 
     val queryBlockingFuture = persistResponse.queryReflectsModificationsFuture
     queryBlockingFutures += queryBlockingFuture
-    queryBlockingFuture map { _ =>
+    queryBlockingFuture.andThen { case _ =>
       queryBlockingFutures -= queryBlockingFuture
     }
 
@@ -153,13 +150,26 @@ class JsEntityAccessImpl()(implicit
     }
   }
 
+  private def awaitQueryBlockingFutures(): Future[Unit] = {
+    if (queryBlockingFutures.isEmpty) {
+      Future.successful((): Unit)
+    } else {
+      Future
+        .sequence(queryBlockingFutures.toVector.map(_.recover { case NonFatal(_) => (): Unit }))
+        .map(_ => (): Unit)
+    }
+  }
+
   private def invokeListenersAsync(func: Listener => Unit): Future[Unit] = {
     Future {
       logExceptions {
         require(!isCallingListeners)
         isCallingListeners = true
-        listeners.foreach(func)
-        isCallingListeners = false
+        try {
+          listeners.foreach(func)
+        } finally {
+          isCallingListeners = false
+        }
       }
     }
   }
