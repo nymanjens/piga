@@ -216,6 +216,14 @@ class JvmEntityAccessBaseTest extends HookedSpecification {
     }
   }
 
+  "JvmClock" in {
+    "produces strictly monotonic wall-clock instants" in {
+      val clock = new hydro.common.time.JvmClock(java.time.ZoneOffset.UTC)
+      val instants = (1 to 1000).map(_ => clock.nowInstant)
+      instants.sliding(2).forall { case Seq(a, b) => b.isAfter(a) } mustEqual true
+    }
+  }
+
   private def assertPersistedUsersEqual(users: User*) = {
     entityAccess.newQuerySync[User]().data() must containTheSameElementsAs(users)
     dbRun(entityAccess.newSlickQuery[User]()) must containTheSameElementsAs(users)
