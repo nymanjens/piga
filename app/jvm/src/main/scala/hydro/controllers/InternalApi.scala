@@ -111,10 +111,13 @@ final class InternalApi @Inject() (implicit
           val nextUpdateToken: UpdateToken = toUpdateToken(clock.nowInstant)
 
           val modifications = {
+            // Subtract a 2-second safety margin to compensate for MySQL's 1-second timestamp precision on the
+            // `date` column so modifications written in the same second as `updateToken` cannot be skipped.
+            val sinceInstant = toInstant(updateToken).minusSeconds(2)
             val modificationEntities = dbRun(
               entityAccess
                 .newSlickQuery[EntityModificationEntity]()
-                .filter(_.instant >= toInstant(updateToken))
+                .filter(_.instant >= sinceInstant)
                 .sortBy(m => (m.instant, m.instantNanos))
             )
             val allModifications = modificationEntities.toStream.map(_.modification).toVector

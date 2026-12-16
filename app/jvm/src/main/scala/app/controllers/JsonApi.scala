@@ -304,10 +304,13 @@ final class JsonApi @Inject() (implicit
       user: User
   ): (Seq[EntityModification], String) = {
     val nextUpdateToken = toUpdateToken(clock.nowInstant)
+    // Subtract a 2-second safety margin to compensate for MySQL's 1-second timestamp precision on the
+    // `date` column so modifications written in the same second as `sinceInstant` cannot be skipped.
+    val queryStartInstant = sinceInstant.minusSeconds(2)
     val modificationEntities = dbRun(
       entityAccess
         .newSlickQuery[EntityModificationEntity]()
-        .filter(_.instant >= sinceInstant)
+        .filter(_.instant >= queryStartInstant)
         .sortBy(m => (m.instant, m.instantNanos))
     )
     val allModifications = modificationEntities.toStream.map(_.modification).toVector

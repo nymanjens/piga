@@ -26,12 +26,14 @@ import hydro.common.publisher.Publishers
 import hydro.common.publisher.TriggerablePublisher
 import hydro.common.testing._
 import hydro.controllers.InternalApi.ScalaJsApiCaller
+import hydro.controllers.helpers.AuthenticatedAction
 import org.junit.runner._
 import org.reactivestreams.Subscriber
 import org.reactivestreams.Subscription
 import org.specs2.runner._
 import play.api.Configuration
 import play.api.Environment
+import play.api.http.websocket.BinaryMessage
 import play.api.mvc.ControllerComponents
 import play.api.test._
 import play.api.test.Helpers._
@@ -174,6 +176,61 @@ class InternalApiPushSocketTest extends HookedSpecification {
           publisher.subscriberCount mustEqual baselineSubscribers
         }
       }
+
+    "include modifications within the 2-second query safety margin" in new WithApplication {
+      implicit val mat = app.materializer
+      val cc = Helpers.stubControllerComponents()
+      val controller = createInternalApi(cc)
+
+      val alice = TestUtils.persist(Users.createUser(loginName = "alice", password = "pw", name = "Alice"))
+      val doc = TestUtils.persist(DocumentEntity(name = "Doc"))
+      TestUtils.persist(
+        DocumentPermissionAndPlacement(
+          documentId = doc.id,
+          userId = alice.id,
+          orderToken = OrderToken.middle,
+        )
+      )
+
+      // Persist a task 1 second before the updateToken (simulating sub-second MySQL truncation boundary)
+      clock.setNowInstant(baseInstant.plusSeconds(10))
+      val boundaryTask = TestUtils.persist(
+        TaskEntity(
+          documentId = doc.id,
+          contentHtml = "Boundary task",
+          orderToken = OrderToken.middle,
+          indentation = 0,
+          collapsed = false,
+          checked = false,
+          delayedUntil = None,
+          tags = Seq(),
+          lastContentModifierUserId = alice.id,
+        )
+      )
+
+      val session = AuthenticatedAction.createSession("alice")
+      val token = toUpdateToken(baseInstant.plusSeconds(11))
+      val authWs = Helpers.await(
+        controller.hydroPushSocketWebsocket(token)(
+          FakeRequest(GET, s"/websocket/hydropush/$token/").withSession(session.data.toSeq: _*)
+        )
+      )
+      authWs must beRight
+
+      val firstPacketFuture = Source
+        .maybe[play.api.http.websocket.Message]
+        .via(authWs.right.get)
+        .collect { case BinaryMessage(data) =>
+          Unpickle[HydroPushSocketPacket].fromBytes(data.asByteBuffer)
+        }
+        .take(1)
+        .runWith(Sink.head)
+
+      val firstPacket = Await.result(firstPacketFuture, 5.seconds)
+      firstPacket must beAnInstanceOf[EntityModificationsWithToken]
+      val mods = firstPacket.asInstanceOf[EntityModificationsWithToken].modifications
+      mods.exists(_.entityId == boundaryTask.id) mustEqual true
+    }
   }
 
   "TriggerablePublisher" should {
