@@ -32,7 +32,6 @@ import hydro.models.slick.SlickUtils.dbApi._
 import hydro.models.slick.SlickUtils.dbRun
 import hydro.models.slick.SlickUtils.instantToSqlTimestampMapper
 import hydro.models.slick.StandardSlickEntityTableDefs.EntityModificationEntityDef
-import org.reactivestreams.Publisher
 import play.api.Configuration
 import play.api.i18n.I18nSupport
 import play.api.i18n.MessagesApi
@@ -275,36 +274,27 @@ final class JsonApi @Inject() (implicit
         Flow.fromSinkAndSourceCoupled(Sink.ignore, Source.single(fullSyncFrame))
 
       case Success(sinceInstant) =>
-        // Subscribe BEFORE querying historical modifications so concurrent edits are buffered & replayed.
-        val livePublisher: Publisher[EntityModificationsWithToken] =
-          Publishers.delayMessagesUntilFirstSubscriber(
-            Publishers.filter(
-              Publishers.map[EntityModificationsWithToken, EntityModificationsWithToken](
-                entityAccess.entityModificationPublisher,
-                mappingFunction = packet =>
-                  packet.copy(modifications = filterModificationsForMobileUser(packet.modifications)),
-              ),
-              filterFunction = _.modifications.nonEmpty,
-            )
+        val liveAndInitialSource: Source[String, _] =
+          Publishers.toBoundedSourceWithInitialSnapshot[EntityModificationsWithToken, String](
+            publisher = entityAccess.entityModificationPublisher,
+            initialElements = () => {
+              val (initialMods, initialNextToken) = queryModificationsSince(sinceInstant)
+              Seq(modificationsFrameToJson(initialMods, initialNextToken))
+            },
+            transform = packet => {
+              val filteredMods = filterModificationsForMobileUser(packet.modifications)
+              if (filteredMods.nonEmpty) {
+                Some(modificationsFrameToJson(filteredMods, packet.nextUpdateToken))
+              } else {
+                None
+              }
+            },
           )
-
-        val (initialMods, initialNextToken) = queryModificationsSince(sinceInstant)
-        val firstFrame = modificationsFrameToJson(initialMods, initialNextToken)
-
-        val liveSource: Source[String, _] = Source.fromPublisher(
-          Publishers.map(
-            livePublisher,
-            (packet: EntityModificationsWithToken) =>
-              modificationsFrameToJson(packet.modifications, packet.nextUpdateToken),
-          )
-        )
         val heartbeatSource: Source[String, _] =
           Source.tick(5.seconds, 5.seconds, Json.stringify(Json.obj("type" -> "heartbeat")))
 
         val out: Source[String, _] =
-          Source
-            .single(firstFrame)
-            .concat(Source.combine(liveSource, heartbeatSource)(Merge(_)))
+          Source.combine(liveAndInitialSource, heartbeatSource)(Merge(_))
 
         Flow.fromSinkAndSourceCoupled(Sink.ignore, out)
     }
