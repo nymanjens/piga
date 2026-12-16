@@ -1,18 +1,161 @@
 package hydro.controllers
 
+import java.nio.ByteBuffer
+import java.time.Instant
+
+import akka.stream.scaladsl.Keep
+import akka.stream.scaladsl.Sink
+import akka.stream.scaladsl.Source
+import app.api.AppEntityPermissions
+import app.api.Picklers._
+import app.api.ScalaJsApi.HydroPushSocketPacket
+import app.api.ScalaJsApi.HydroPushSocketPacket.EntityModificationsWithToken
+import app.api.ScalaJsApiServerFactory
+import app.common.testing._
+import app.models.access.JvmEntityAccess
+import app.models.document.DocumentEntity
+import app.models.document.DocumentPermissionAndPlacement
+import app.models.document.TaskEntity
+import app.models.user.User
+import app.models.user.Users
+import boopickle.Default._
+import com.google.inject._
+import hydro.common.OrderToken
+import hydro.common.UpdateTokens.toUpdateToken
 import hydro.common.publisher.Publishers
 import hydro.common.publisher.TriggerablePublisher
+import hydro.common.testing._
+import hydro.controllers.InternalApi.ScalaJsApiCaller
 import org.junit.runner._
 import org.reactivestreams.Subscriber
 import org.reactivestreams.Subscription
-import org.specs2.mutable._
 import org.specs2.runner._
+import play.api.Configuration
+import play.api.Environment
+import play.api.mvc.ControllerComponents
+import play.api.test._
 
 import scala.collection.immutable.Seq
 import scala.collection.mutable
+import scala.concurrent.Await
+import scala.concurrent.duration._
 
 @RunWith(classOf[JUnitRunner])
-class InternalApiPushSocketTest extends Specification {
+class InternalApiPushSocketTest extends HookedSpecification {
+
+  @Inject implicit private val entityAccess: JvmEntityAccess = null
+  @Inject implicit private val clock: FakeClock = null
+  @Inject implicit private val playConfiguration: Configuration = null
+
+  private val baseInstant = Instant.ofEpochSecond(1700000000L)
+
+  override def before() = {
+    Guice.createInjector(new TestModule).injectMembers(this)
+    clock.setNowInstant(baseInstant)
+  }
+
+  private def createInternalApi(cc: ControllerComponents): InternalApi = {
+    val permissions = new AppEntityPermissions()(entityAccess)
+    val apiServerFactory = new ScalaJsApiServerFactory()(
+      entityAccess = entityAccess,
+      clock = clock,
+      i18n = new FakePlayI18n,
+      entityPermissions = permissions,
+    )
+    val dummyCaller = new ScalaJsApiCaller {
+      override def apply(path: String, argsMap: Map[String, ByteBuffer])(implicit user: User): ByteBuffer =
+        ByteBuffer.allocate(0)
+    }
+    new InternalApi()(
+      messagesApi = cc.messagesApi,
+      components = cc,
+      clock = clock,
+      entityAccess = entityAccess,
+      entityPermissions = permissions,
+      scalaJsApiServerFactory = apiServerFactory,
+      playConfiguration = playConfiguration,
+      env = Environment.simple(),
+      scalaJsApiCaller = dummyCaller,
+    )
+  }
+
+  "InternalApi WebSockets" should {
+    "stream initial snapshot, heartbeats, and live entity modifications together in Akka Streams" in
+      new WithApplication {
+        implicit val mat = app.materializer
+        val cc = Helpers.stubControllerComponents()
+        val controller = createInternalApi(cc)
+
+        val alice = TestUtils.persist(Users.createUser(loginName = "alice", password = "pw", name = "Alice"))
+        val doc = TestUtils.persist(DocumentEntity(name = "Alice Doc"))
+        TestUtils.persist(
+          DocumentPermissionAndPlacement(
+            documentId = doc.id,
+            userId = alice.id,
+            orderToken = OrderToken.middle,
+          )
+        )
+
+        val sinceToken = toUpdateToken(baseInstant.plusSeconds(1))
+        val publisher = entityAccess.entityModificationPublisher
+          .asInstanceOf[TriggerablePublisher[EntityModificationsWithToken]]
+        val baselineSubscribers = publisher.subscriberCount
+
+        val flow = controller.buildHydroPushSocketFlow(
+          updateToken = sinceToken,
+          heartbeatInterval = 100.milliseconds,
+        )(alice)
+
+        // Subscribing happens synchronously when building the flow
+        publisher.subscriberCount mustEqual baselineSubscribers + 1
+
+        val (closePromise, packetsFuture) = Source
+          .maybe[Array[Byte]]
+          .via(flow)
+          .map(bytes => Unpickle[HydroPushSocketPacket].fromBytes(ByteBuffer.wrap(bytes)))
+          .take(4)
+          .toMat(Sink.seq)(Keep.both)
+          .run()
+
+        // Trigger a live modification while heartbeats are also ticking
+        clock.setNowInstant(baseInstant.plusSeconds(5))
+        val liveTask = TestUtils.persist(
+          TaskEntity(
+            documentId = doc.id,
+            contentHtml = "Live task",
+            orderToken = OrderToken.middle,
+            indentation = 0,
+            collapsed = false,
+            checked = false,
+            delayedUntil = None,
+            tags = Seq(),
+            lastContentModifierUserId = alice.id,
+          )
+        )
+
+        val packets = Await.result(packetsFuture, 5.seconds)
+        closePromise.trySuccess(None)
+
+        packets.size mustEqual 4
+        packets.exists {
+          case HydroPushSocketPacket.Heartbeat => true
+          case _                               => false
+        } mustEqual true
+        packets.exists {
+          case HydroPushSocketPacket.VersionCheck(_) => true
+          case _                                     => false
+        } mustEqual true
+        packets.exists {
+          case EntityModificationsWithToken(mods, _) => mods.exists(_.entityId == liveTask.id)
+          case _                                     => false
+        } mustEqual true
+
+        // After stream completes/cancels, subscriber must be cleaned up
+        eventually(retries = 20, sleep = 50.milliseconds) {
+          publisher.subscriberCount mustEqual baselineSubscribers
+        }
+      }
+  }
 
   "TriggerablePublisher" should {
     "continue delivering to remaining subscribers when one subscriber throws" in {
