@@ -1,10 +1,12 @@
 package hydro.scala2js
 
+import java.time.Duration
 import java.time.Instant
 import java.time.Month.MARCH
 import app.common.testing.TestObjects._
 import app.models.access.ModelFields
 import app.models.user.User
+import hydro.common.time.JsClock
 import hydro.common.time.LocalDateTime
 import hydro.models.modification.EntityModification
 import hydro.models.modification.EntityType
@@ -95,6 +97,25 @@ object StandardConvertersTest extends TestSuite {
 
     "LocalDateTimeConverter" - {
       testToJsAndBack[LocalDateTime](LocalDateTime.of(2022, MARCH, 13, 12, 13))
+    }
+
+    "JsClock calibration" - {
+      val clock = new JsClock
+      val localRef = Instant.now()
+
+      clock.calibrateToServerInstant(
+        serverInstant = localRef.plusSeconds(3600),
+        localReferenceInstant = localRef,
+      )
+      val shiftedForward = Duration.between(Instant.now(), clock.nowInstant).toMillis
+      assert(shiftedForward > 3590000L && shiftedForward < 3610000L)
+
+      clock.calibrateToServerInstant(
+        serverInstant = localRef.minusSeconds(3600),
+        localReferenceInstant = localRef,
+      )
+      val shiftedBackward = Duration.between(Instant.now(), clock.nowInstant).toMillis
+      assert(shiftedBackward < -3590000L && shiftedBackward > -3610000L)
     }
 
     "InstantConverter" - {

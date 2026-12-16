@@ -1,8 +1,12 @@
 package app.flux
 
+import java.time.Duration
+import java.time.Instant
+
 import hydro.common.BrowserUtils
 import hydro.common.JsLoggingUtils.logExceptions
 import hydro.common.JsLoggingUtils.logFailure
+import hydro.common.UpdateTokens
 import org.scalajs.dom
 import org.scalajs.dom.console
 
@@ -10,6 +14,7 @@ import scala.async.Async.async
 import scala.async.Async.await
 import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
 import scala.scalajs.js
+import scala.util.Try
 
 object ClientApp {
 
@@ -26,7 +31,19 @@ object ClientApp {
 
     val apiModule = new app.api.Module
     implicit val scalaJsApiClient = apiModule.scalaJsApiClient
+    val initialDataRequestStart = Instant.now()
     implicit val initialDataResponse = await(logFailure(scalaJsApiClient.getInitialData()))
+    val initialDataRequestEnd = Instant.now()
+
+    Try {
+      val serverInstant = UpdateTokens.toInstant(initialDataResponse.nextUpdateToken)
+      val halfRttMillis = Duration.between(initialDataRequestStart, initialDataRequestEnd).toMillis / 2L
+      val estimatedLocalInstant = initialDataRequestStart.plusMillis(halfRttMillis)
+      commonTimeModule.jsClock.calibrateToServerInstant(
+        serverInstant = serverInstant,
+        localReferenceInstant = estimatedLocalInstant,
+      )
+    }
 
     logExceptions {
       implicit val globalModule = new ClientAppModule()
