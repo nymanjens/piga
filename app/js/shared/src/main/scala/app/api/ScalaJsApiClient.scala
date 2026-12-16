@@ -75,12 +75,15 @@ object ScalaJsApiClient {
       HttpPostAutowireClient[ScalaJsApi].upsertUser(userPrototype).call()
     }
 
+    private val requestTimeoutMillis = 30000
+
     private object HttpPostAutowireClient extends autowire.Client[ByteBuffer, Pickler, Pickler] {
       override def doCall(req: Request): Future[ByteBuffer] = {
         dom.ext.Ajax
           .post(
             url = "/scalajsapi/" + req.path.last,
             data = Pickle.intoBytes(req.args),
+            timeout = requestTimeoutMillis,
             responseType = "arraybuffer",
             headers = Map("Content-Type" -> "application/octet-stream"),
           )
@@ -97,6 +100,7 @@ object ScalaJsApiClient {
         dom.ext.Ajax
           .get(
             url = "/scalajsapi/" + req.path.last,
+            timeout = requestTimeoutMillis,
             responseType = "arraybuffer",
             headers = Map("Content-Type" -> "application/octet-stream"),
           )
