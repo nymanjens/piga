@@ -47,17 +47,19 @@ final class InternalApi @Inject() (implicit
 ) extends AbstractController(components)
     with I18nSupport {
 
-  def scalaJsApiPost(path: String) = AuthenticatedAction(parse.raw) { implicit user => implicit request =>
-    val requestBuffer: ByteBuffer = request.body.asBytes(parse.UNLIMITED).get.asByteBuffer
-    val argsMap = Unpickle[Map[String, ByteBuffer]].fromBytes(requestBuffer)
+  def scalaJsApiPost(path: String) = AuthenticatedAction.forApi(parse.raw) {
+    implicit user => implicit request =>
+      val requestBuffer: ByteBuffer = request.body.asBytes(parse.UNLIMITED).get.asByteBuffer
+      val argsMap = Unpickle[Map[String, ByteBuffer]].fromBytes(requestBuffer)
 
-    val bytes = doScalaJsApiCall(path, argsMap)
-    Ok(bytes)
+      val bytes = doScalaJsApiCall(path, argsMap)
+      Ok(bytes)
   }
 
-  def scalaJsApiGet(path: String) = AuthenticatedAction(parse.raw) { implicit user => implicit request =>
-    val bytes = doScalaJsApiCall(path, argsMap = Map())
-    Ok(bytes)
+  def scalaJsApiGet(path: String) = AuthenticatedAction.forApi(parse.raw) {
+    implicit user => implicit request =>
+      val bytes = doScalaJsApiCall(path, argsMap = Map())
+      Ok(bytes)
   }
 
   def scalaJsApiWebsocket = WebSocket.acceptOrResult[Array[Byte], Array[Byte]] { request =>

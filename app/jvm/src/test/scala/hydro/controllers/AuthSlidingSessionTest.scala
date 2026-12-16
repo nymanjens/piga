@@ -113,6 +113,33 @@ class AuthSlidingSessionTest extends HookedSpecification {
     result.newSession.get.isEmpty mustEqual true
   }
 
+  "AuthenticatedAction.forApi returns 401 when unauthenticated" in new WithApplication {
+    implicit val mat = app.materializer
+    implicit val cc: ControllerComponents = Helpers.stubControllerComponents()
+    TestUtils.persist(Users.createUser(loginName = "alice", password = "pw", name = "Alice"))
+
+    val syncApiAction = AuthenticatedAction.forApi { implicit user => implicit request =>
+      Results.Ok(user.loginName)
+    }
+
+    // Missing session -> 401 Unauthorized (not 303 Redirect)
+    Helpers.await(call(syncApiAction, FakeRequest(GET, "/scalajsapi/test"))).header.status mustEqual
+      UNAUTHORIZED
+
+    // Unknown user in session -> 401 Unauthorized
+    Helpers
+      .await(call(syncApiAction, FakeRequest(GET, "/scalajsapi/test").withSession("username" -> "ghost")))
+      .header
+      .status mustEqual UNAUTHORIZED
+
+    // Valid session -> 200 OK
+    val authed = Helpers.await(
+      call(syncApiAction, FakeRequest(GET, "/scalajsapi/test").withSession("username" -> "alice"))
+    )
+    authed.header.status mustEqual OK
+    contentAsString(Future.successful(authed)) mustEqual "alice"
+  }
+
   "StandardActions.validateApplicationSecret uses constant-time check and does not leak secret" in {
     val config: Configuration = Configuration("play.http.secret.key" -> "super-secret-value-123")
 

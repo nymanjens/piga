@@ -11,7 +11,10 @@ import play.api.mvc._
 
 import scala.util.Try
 
-abstract class AuthenticatedAction[A](bodyParser: BodyParser[A])(implicit
+abstract class AuthenticatedAction[A](
+    bodyParser: BodyParser[A],
+    onUnauthorized: RequestHeader => Result = AuthenticatedAction.onUnauthorized,
+)(implicit
     entityAccess: JvmEntityAccess,
     controllerComponents: ControllerComponents,
     playConfiguration: play.api.Configuration,
@@ -19,13 +22,13 @@ abstract class AuthenticatedAction[A](bodyParser: BodyParser[A])(implicit
 ) extends EssentialAction {
 
   private val delegate: EssentialAction = {
-    Security.Authenticated(AuthenticatedAction.username, AuthenticatedAction.onUnauthorized) { username =>
+    Security.Authenticated(AuthenticatedAction.username, onUnauthorized) { username =>
       controllerComponents.actionBuilder(bodyParser) { request =>
         entityAccess.newQuerySync[User]().findOne(ModelFields.User.loginName === username) match {
           case Some(user) =>
             AuthenticatedAction.maybeRefreshSession(calculateResult(user, request), request)
           case None =>
-            AuthenticatedAction.onUnauthorized(request)
+            onUnauthorized(request)
         }
       }
     }
@@ -64,6 +67,28 @@ object AuthenticatedAction {
       clock: Clock,
   ): AuthenticatedAction[AnyContent] = {
     apply(controllerComponents.parsers.defaultBodyParser)(userAndRequestToResult)
+  }
+
+  def forApi[A](bodyParser: BodyParser[A])(userAndRequestToResult: UserAndRequestToResult[A])(implicit
+      entityAccess: JvmEntityAccess,
+      controllerComponents: ControllerComponents,
+      playConfiguration: play.api.Configuration,
+      clock: Clock,
+  ): AuthenticatedAction[A] = {
+    new AuthenticatedAction[A](bodyParser, onUnauthorized = _ => Results.Unauthorized) {
+      override def calculateResult(implicit user: User, request: Request[A]): Result = {
+        userAndRequestToResult(user)(request)
+      }
+    }
+  }
+
+  def forApi(userAndRequestToResult: UserAndRequestToResult[AnyContent])(implicit
+      entityAccess: JvmEntityAccess,
+      controllerComponents: ControllerComponents,
+      playConfiguration: play.api.Configuration,
+      clock: Clock,
+  ): AuthenticatedAction[AnyContent] = {
+    forApi(controllerComponents.parsers.defaultBodyParser)(userAndRequestToResult)
   }
 
   def requireAdminUser(userAndRequestToResult: UserAndRequestToResult[AnyContent])(implicit
