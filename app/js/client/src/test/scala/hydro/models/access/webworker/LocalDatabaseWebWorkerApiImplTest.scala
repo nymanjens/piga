@@ -1,5 +1,14 @@
 package hydro.models.access.webworker
 
+import app.common.testing.TestObjects._
+import app.scala2js.AppConverters._
+import hydro.models.access.LocalDatabaseImpl
+import hydro.models.access.LocalDatabaseImpl.SecondaryIndexFunction
+import hydro.models.access.PendingModificationsListener
+import hydro.models.access.webworker.LocalDatabaseWebWorkerApi.LokiQuery
+import hydro.models.access.webworker.LocalDatabaseWebWorkerApi.WriteOperation
+import hydro.models.modification.EntityModification
+import hydro.scala2js.Scala2Js
 import utest._
 
 import scala.async.Async.async
@@ -138,5 +147,76 @@ object LocalDatabaseWebWorkerApiImplTest extends TestSuite {
         savePromises.size ==> 2
       }
     }
+
+    "LocalDatabaseImpl" - {
+      "batches Update lookups per entityType and registers pendingModifications broadcast collection" - async {
+        val fakeClient = new FakeWebWorkerClient()
+        implicit val webWorker: LocalDatabaseWebWorkerApi.ForClient = fakeClient
+        implicit val secondaryIndexFunction: SecondaryIndexFunction = SecondaryIndexFunction(_ => Seq())
+
+        val db = await(LocalDatabaseImpl.createInMemoryForTests())
+        db.registerPendingModificationsListener(new PendingModificationsListener {
+          override def onPendingModificationAddedByOtherInstance(modification: EntityModification): Unit = {}
+          override def onPendingModificationRemovedByOtherInstance(
+              modificationPseudoUniqueIdentifier: Long
+          ): Unit = {}
+        })
+
+        // Trigger a batched applyModifications with 2 updates of the same entityType
+        val userA = testUserA.copy(idOption = Some(101L))
+        val userB = testUserB.copy(idOption = Some(102L))
+        fakeClient.seedQueryResult(Seq(Scala2Js.toJsMap(userA), Scala2Js.toJsMap(userB)))
+
+        await(
+          db.applyModifications(
+            Seq(
+              EntityModification.Update(userA.copy(name = "A2")),
+              EntityModification.Update(userB.copy(name = "B2")),
+            )
+          ).map(_ => (): Unit)
+        )
+
+        // Both User updates should have been fetched in a SINGLE batched AnyOf query
+        fakeClient.executedDataQueries.size ==> 1
+        // registerPendingModificationsListener should have issued AddCollection(broadcastWriteOperations = true)
+        fakeClient.appliedWriteBatches.flatten.exists {
+          case WriteOperation.AddCollection("pendingModifications", _, _, true) => true
+          case _                                                                => false
+        } ==> true
+      }
+    }
+  }
+
+  private final class FakeWebWorkerClient extends LocalDatabaseWebWorkerApi.ForClient {
+    val executedDataQueries: mutable.Buffer[LokiQuery] = mutable.Buffer()
+    val appliedWriteBatches: mutable.Buffer[Seq[WriteOperation]] = mutable.Buffer()
+    private var nextQueryResult: Seq[js.Dictionary[js.Any]] = Seq()
+
+    def seedQueryResult(result: Seq[js.Dictionary[js.Any]]): Unit = {
+      nextQueryResult = result
+    }
+
+    override def createIfNecessary(
+        dbName: String,
+        inMemory: Boolean,
+        separateDbPerCollection: Boolean,
+    ): Future[Unit] = Future.successful((): Unit)
+
+    override def executeDataQuery(lokiQuery: LokiQuery): Future[Seq[js.Dictionary[js.Any]]] = {
+      executedDataQueries += lokiQuery
+      Future.successful(nextQueryResult)
+    }
+
+    override def executeCountQuery(lokiQuery: LokiQuery): Future[Int] =
+      Future.successful(nextQueryResult.size)
+
+    override def applyWriteOperations(operations: Seq[WriteOperation]): Future[Boolean] = {
+      appliedWriteBatches += operations
+      Future.successful(true)
+    }
+
+    override def saveDatabase(): Future[Unit] = Future.successful((): Unit)
+
+    override def registerListener(listener: LocalDatabaseWebWorkerApi.ForClient.Listener): Unit = {}
   }
 }
