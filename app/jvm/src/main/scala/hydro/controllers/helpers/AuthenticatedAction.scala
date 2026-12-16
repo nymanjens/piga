@@ -9,6 +9,7 @@ import hydro.common.time.Clock
 import hydro.models.access.DbQueryImplicits._
 import play.api.mvc._
 
+import scala.concurrent.Future
 import scala.util.Try
 
 abstract class AuthenticatedAction[A](
@@ -23,12 +24,13 @@ abstract class AuthenticatedAction[A](
 
   private val delegate: EssentialAction = {
     Security.Authenticated(AuthenticatedAction.username, onUnauthorized) { username =>
-      controllerComponents.actionBuilder(bodyParser) { request =>
+      controllerComponents.actionBuilder.async(bodyParser) { request =>
+        implicit val ec = controllerComponents.executionContext
         entityAccess.newQuerySync[User]().findOne(ModelFields.User.loginName === username) match {
           case Some(user) =>
-            AuthenticatedAction.maybeRefreshSession(calculateResult(user, request), request)
+            calculateResultAsync(user, request).map(AuthenticatedAction.maybeRefreshSession(_, request))
           case None =>
-            onUnauthorized(request)
+            Future.successful(onUnauthorized(request))
         }
       }
     }
@@ -36,12 +38,17 @@ abstract class AuthenticatedAction[A](
 
   override def apply(requestHeader: RequestHeader) = delegate.apply(requestHeader)
 
-  def calculateResult(implicit user: User, request: Request[A]): Result
+  def calculateResult(implicit user: User, request: Request[A]): Result =
+    throw new UnsupportedOperationException("Must override calculateResult or calculateResultAsync")
+
+  def calculateResultAsync(implicit user: User, request: Request[A]): Future[Result] =
+    Future.successful(calculateResult)
 }
 
 object AuthenticatedAction {
 
   type UserAndRequestToResult[A] = User => Request[A] => Result
+  type UserAndRequestToFutureResult[A] = User => Request[A] => Future[Result]
 
   private val usernameSessionKey = "username"
   private val lastSessionRefreshEpochSecondsKey = "lastRefresh"
@@ -91,6 +98,21 @@ object AuthenticatedAction {
     forApi(controllerComponents.parsers.defaultBodyParser)(userAndRequestToResult)
   }
 
+  def forApiAsync[A](bodyParser: BodyParser[A])(
+      userAndRequestToResult: UserAndRequestToFutureResult[A]
+  )(implicit
+      entityAccess: JvmEntityAccess,
+      controllerComponents: ControllerComponents,
+      playConfiguration: play.api.Configuration,
+      clock: Clock,
+  ): AuthenticatedAction[A] = {
+    new AuthenticatedAction[A](bodyParser, onUnauthorized = _ => Results.Unauthorized) {
+      override def calculateResultAsync(implicit user: User, request: Request[A]): Future[Result] = {
+        userAndRequestToResult(user)(request)
+      }
+    }
+  }
+
   def requireAdminUser(userAndRequestToResult: UserAndRequestToResult[AnyContent])(implicit
       entityAccess: JvmEntityAccess,
       controllerComponents: ControllerComponents,
@@ -124,9 +146,9 @@ object AuthenticatedAction {
     )
 
   /**
-    * Re-issues the session cookie at most once per `minSessionRefreshInterval` (1 day) so active users get
-    * a sliding expiration window without re-signing cookies on every request.
-    */
+   * Re-issues the session cookie at most once per `minSessionRefreshInterval` (1 day) so active users get
+   * a sliding expiration window without re-signing cookies on every request.
+   */
   def maybeRefreshSession(result: Result, request: RequestHeader)(implicit clock: Clock): Result = {
     if (result.newSession.isDefined) {
       result
