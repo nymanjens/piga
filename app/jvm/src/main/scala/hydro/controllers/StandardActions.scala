@@ -61,14 +61,15 @@ final class StandardActions @Inject() (implicit
 
       val cutoffTime = clock.nowInstant.minus(Duration.ofDays(182))
 
-      val totalCount =
-        dbRun(entityAccess.newSlickQuery[EntityModificationEntity]().map(_.instantNanos)).length
-      val oldModificationsCount = dbRun(
+      val totalCount: Int =
+        dbRun(entityAccess.newSlickQuery[EntityModificationEntity]().length.result)
+      val oldModificationsCount: Int = dbRun(
         entityAccess
           .newSlickQuery[EntityModificationEntity]()
           .filter(_.instant < cutoffTime)
-          .map(_.instantNanos)
-      ).length
+          .length
+          .result
+      )
 
       val extraInfo = if (dryOrWetRun == "wet") {
         val result: Int = dbRun(
@@ -88,7 +89,6 @@ final class StandardActions @Inject() (implicit
           s"Number of entity modifications to be removed: $oldModificationsCount\n\n" + extraInfo
       )
   }
-
 }
 
 object StandardActions {

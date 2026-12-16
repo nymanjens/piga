@@ -20,6 +20,8 @@ import play.api.mvc.Results
 import play.api.test._
 import play.api.test.Helpers._
 
+import scala.concurrent.Future
+
 @RunWith(classOf[JUnitRunner])
 class AuthSlidingSessionTest extends HookedSpecification {
 
@@ -127,6 +129,40 @@ class AuthSlidingSessionTest extends HookedSpecification {
     thrown must contain("Invalid application secret")
     thrown must not(contain("super-secret-value-123"))
     thrown must not(contain("wrong-attempt-456"))
+  }
+
+  "StandardActions.clearOldEntityModifications counts and deletes old modifications" in new WithApplication {
+    implicit val mat = app.materializer
+    val cc = Helpers.stubControllerComponents()
+    val secret = "test-secret-key"
+    val testConfig = Configuration("play.http.secret.key" -> secret)
+    val standardActions = new StandardActions()(
+      messagesApi = cc.messagesApi,
+      components = cc,
+      entityAccess = entityAccess,
+      playConfiguration = testConfig,
+      env = Environment.simple(),
+      clock = clock,
+    )
+
+    // Persist one old user (200 days ago) and one recent user (today)
+    clock.setNowInstant(baseInstant.minus(Duration.ofDays(200)))
+    TestUtils.persist(Users.createUser(loginName = "olduser", password = "pw", name = "Old"))
+    clock.setNowInstant(baseInstant)
+    TestUtils.persist(Users.createUser(loginName = "newuser", password = "pw", name = "New"))
+
+    val dryResult =
+      Helpers.await(call(standardActions.clearOldEntityModifications("dry", secret), FakeRequest()))
+    dryResult.header.status mustEqual OK
+    val dryBody = contentAsString(Future.successful(dryResult))
+    dryBody must contain("Total number of entity modifications: 2")
+    dryBody must contain("Number of entity modifications to be removed: 1")
+
+    val wetResult =
+      Helpers.await(call(standardActions.clearOldEntityModifications("wet", secret), FakeRequest()))
+    wetResult.header.status mustEqual OK
+    val wetBody = contentAsString(Future.successful(wetResult))
+    wetBody must contain("Successfully removed 1 old modifications")
   }
 
   "Auth.amILoggedIn refreshes session at most once per day and ignores unauthenticated requests" in
