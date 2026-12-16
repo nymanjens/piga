@@ -22,6 +22,7 @@ import org.scalajs.dom.raw.Event
 
 import scala.async.Async.async
 import scala.async.Async.await
+import scala.collection.mutable
 import scala.concurrent.Future
 import scala.concurrent.Promise
 import scala.concurrent.duration._
@@ -31,17 +32,27 @@ import scala.scalajs.js
 final class HydroPushSocketClientFactory(implicit clock: Clock) {
 
   private val _pushClientsAreOnline: WritableListenable[Boolean] = WritableListenable(true)
+  private val activeClients: mutable.Set[HydroPushSocketClient] = mutable.LinkedHashSet()
 
   private[access] def createClient(
       name: String,
       updateToken: UpdateToken,
       onMessageReceived: EntityModificationsWithToken => Future[Unit],
   ): HydroPushSocketClient = {
-    new HydroPushSocketClient(name, updateToken, onMessageReceived)
+    val client = new HydroPushSocketClient(name, updateToken, onMessageReceived)
+    activeClients.add(client)
+    client
   }
 
   /** Returns true if a push client socket is open or if there is no reason to believe it wouldn't be able to open. */
   def pushClientsAreOnline: Listenable[Boolean] = _pushClientsAreOnline
+
+  /** Immediately tears down and re-opens all active push client connections. */
+  def reconnectNow(): Unit = {
+    for (client <- activeClients.toVector) {
+      client.reconnectNow()
+    }
+  }
 
   private[access] final class HydroPushSocketClient private[HydroPushSocketClientFactory] (
       name: String,
@@ -57,6 +68,7 @@ final class HydroPushSocketClientFactory(implicit clock: Clock) {
     private var lastPacketTime: Instant = clock.nowInstant
 
     private var isClosed: Boolean = false
+    private var reconnectAttempt: Int = 0
     private var reconnectTimerHandle: Option[js.timers.SetTimeoutHandle] = None
     private var watchdogTimerHandle: Option[js.timers.SetTimeoutHandle] = None
     private var activeHandle: Option[WebsocketClient.Handle[ByteBuffer]] = Some(
@@ -84,8 +96,15 @@ final class HydroPushSocketClientFactory(implicit clock: Clock) {
 
     def firstMessageWasProcessedFuture: Future[Unit] = firstMessageWasProcessedPromise.future
 
+    def reconnectNow(): Unit = {
+      if (!isClosed) {
+        forceReconnect("manual reconnect requested")
+      }
+    }
+
     def close(): Unit = {
       isClosed = true
+      activeClients.remove(this)
       cancelReconnectTimer()
       watchdogTimerHandle.foreach(js.timers.clearTimeout)
       watchdogTimerHandle = None
@@ -107,6 +126,7 @@ final class HydroPushSocketClientFactory(implicit clock: Clock) {
 
       activeHandle match {
         case None =>
+          reconnectAttempt = 0
           openWebsocketIfEmpty()
 
         case Some(handle) =>
@@ -135,6 +155,7 @@ final class HydroPushSocketClientFactory(implicit clock: Clock) {
       val oldHandle = activeHandle
       activeHandle = None
       oldHandle.foreach(_.close())
+      reconnectAttempt = 0
       openWebsocketIfEmpty()
     }
 
@@ -145,10 +166,12 @@ final class HydroPushSocketClientFactory(implicit clock: Clock) {
       }
     }
 
-    private def scheduleReconnect(): Unit = {
+    private def scheduleReconnectWithBackoff(): Unit = {
       if (!isClosed && activeHandle.isEmpty && reconnectTimerHandle.isEmpty) {
+        val delayMillis = math.min(10000, 500 * (1 << math.min(reconnectAttempt, 5)))
+        reconnectAttempt += 1
         reconnectTimerHandle = Some(
-          js.timers.setTimeout(10.seconds) {
+          js.timers.setTimeout(delayMillis.milliseconds) {
             logExceptions {
               reconnectTimerHandle = None
               openWebsocketIfEmpty()
@@ -175,7 +198,7 @@ final class HydroPushSocketClientFactory(implicit clock: Clock) {
           firstMessageWasProcessedPromise.tryFailure(
             new RuntimeException(s"[$name] $reason before first message was processed")
           )
-          scheduleReconnect()
+          scheduleReconnectWithBackoff()
         }
       }
 
@@ -186,6 +209,7 @@ final class HydroPushSocketClientFactory(implicit clock: Clock) {
           if (!isClosed && activeHandle.contains(thisHandle)) {
             // Update liveness immediately upon receiving any frame (before async processing)
             lastPacketTime = clock.nowInstant
+            reconnectAttempt = 0
             _pushClientsAreOnline.set(true)
 
             val packet = Unpickle[HydroPushSocketPacket].fromBytes(bytes)
@@ -212,13 +236,12 @@ final class HydroPushSocketClientFactory(implicit clock: Clock) {
         onError = () => handleDisconnect("WebSocket encountered an error"),
         onClose = () => handleDisconnect("WebSocket was closed"),
       )
-
       thisHandle
     }
 
     /**
-     * Checks that the last received packet (which includes heartbeats) was not too long ago. If it was too long ago,
-     * the websocket is probably in a broken state, so it will be closed and recreated.
+     * Periodically checks that regular heartbeats arrive and that sockets do not remain stuck in CONNECTING.
+     * If a connection appears dead, it is closed and re-opened immediately.
      */
     private def startCheckingLastPacketTimeNotTooLongAgo(): Unit = {
       val checkInterval = 5.seconds
