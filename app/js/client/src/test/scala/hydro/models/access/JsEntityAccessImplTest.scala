@@ -114,6 +114,46 @@ object JsEntityAccessImplTest extends TestSuite {
 
         fakeLocalDatabase.allModifications ==> Seq(testModificationA)
       }
+
+      "startup edit before localDatabase loads does not wedge pendingModifications" - async {
+        await(entityAccess.persistModifications(Seq(testModification)))
+        entityAccess.pendingModifications.modifications ==> Seq()
+
+        localDatabasePromise.success(fakeLocalDatabase)
+        await(remoteDatabaseProxy.localDatabaseReadyFuture)
+
+        await(fakeLocalDatabase.pendingModifications()) ==> Seq()
+        entityAccess.pendingModifications.modifications ==> Seq()
+      }
+
+      "HTTP 200 OK clears pendingModifications even without push socket echo" - async {
+        localDatabasePromise.success(fakeLocalDatabase)
+        await(remoteDatabaseProxy.localDatabaseReadyFuture)
+
+        await(entityAccess.persistModifications(Seq(testModification)))
+
+        entityAccess.pendingModifications.modifications ==> Seq()
+        await(fakeLocalDatabase.pendingModifications()) ==> Seq()
+        fakeApiClient.persistCalls.last ==> ((Seq(testModification), true))
+      }
+
+      "failed persist keeps modification pending until retry succeeds" - async {
+        localDatabasePromise.success(fakeLocalDatabase)
+        await(remoteDatabaseProxy.localDatabaseReadyFuture)
+
+        fakeApiClient.setFailPersistWith(Some(new RuntimeException("offline")))
+        val failedFuture = entityAccess.persistModifications(Seq(testModification))
+        await(failedFuture.failed)
+
+        entityAccess.pendingModifications.modifications ==> Seq(testModification)
+        await(fakeLocalDatabase.pendingModifications()) ==> Seq(testModification)
+
+        fakeApiClient.setFailPersistWith(None)
+        await(remoteDatabaseProxy.retryPendingModifications())
+
+        entityAccess.pendingModifications.modifications ==> Seq()
+        await(fakeLocalDatabase.pendingModifications()) ==> Seq()
+      }
     }
   }
 

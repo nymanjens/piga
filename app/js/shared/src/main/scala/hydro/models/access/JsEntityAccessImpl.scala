@@ -4,6 +4,7 @@ import app.api.ScalaJsApiClient
 import hydro.models.modification.EntityModification
 import hydro.models.modification.EntityType
 import hydro.common.JsLoggingUtils.logExceptions
+import hydro.common.JsLoggingUtils.logFailure
 import hydro.common.Listenable
 import hydro.common.Listenable.WritableListenable
 import hydro.models.Entity
@@ -29,6 +30,8 @@ class JsEntityAccessImpl()(implicit
   private val queryBlockingFutures: mutable.Buffer[Future[Unit]] = mutable.Buffer()
   private val _localDatabaseHasBeenLoaded: WritableListenable[Boolean] = WritableListenable(false)
 
+  remoteDatabaseProxy.registerPendingModificationsAcknowledgedListener(onPendingModificationsAcknowledged)
+
   // Attach events to local database loading
   async {
     await(remoteDatabaseProxy.localDatabaseReadyFuture)
@@ -51,10 +54,7 @@ class JsEntityAccessImpl()(implicit
     // Optional: Try sending the existing pending modifications at application start, in the hope that the browser
     // is now online.
     if (existingPendingModifications.nonEmpty) {
-      apiClient.persistEntityModifications(
-        existingPendingModifications,
-        waitUntilQueryReflectsModifications = false,
-      )
+      logFailure(remoteDatabaseProxy.retryPendingModifications())
     }
 
     // TODO: Move to SharedWorker
@@ -62,10 +62,7 @@ class JsEntityAccessImpl()(implicit
     hydroPushSocketClientFactory.pushClientsAreOnline.registerListener { isOnline =>
       if (isOnline) {
         if (_pendingModifications.modifications.nonEmpty) {
-          apiClient.persistEntityModifications(
-            _pendingModifications.modifications,
-            waitUntilQueryReflectsModifications = false,
-          )
+          logFailure(remoteDatabaseProxy.retryPendingModifications())
         }
       }
     }
@@ -143,6 +140,19 @@ class JsEntityAccessImpl()(implicit
   }
 
   // **************** Private helper methods ****************//
+  private def onPendingModificationsAcknowledged(
+      modifications: Seq[EntityModification],
+      notifyListeners: Boolean,
+  ): Future[Unit] = {
+    val previouslyPending = _pendingModifications.modifications
+    _pendingModifications --= modifications
+    if (notifyListeners && _pendingModifications.modifications != previouslyPending) {
+      invokeListenersAsync(_.modificationsAddedOrPendingStateChanged(modifications))
+    } else {
+      Future.successful((): Unit)
+    }
+  }
+
   private def invokeListenersAsync(func: Listener => Unit): Future[Unit] = {
     Future {
       logExceptions {
