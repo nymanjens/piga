@@ -2,7 +2,11 @@ package hydro.scala2js
 
 import java.time.Duration
 import java.time.Instant
+import java.time.Month.DECEMBER
+import java.time.Month.JANUARY
+import java.time.Month.JUNE
 import java.time.Month.MARCH
+import java.time.Month.MAY
 import app.common.testing.TestObjects._
 import app.models.access.ModelFields
 import app.models.user.User
@@ -96,7 +100,34 @@ object StandardConvertersTest extends TestSuite {
     }
 
     "LocalDateTimeConverter" - {
-      testToJsAndBack[LocalDateTime](LocalDateTime.of(2022, MARCH, 13, 12, 13))
+      "modern dates" - {
+        testToJsAndBack[LocalDateTime](LocalDateTime.of(2022, MARCH, 13, 12, 13))
+      }
+      "pre-1970 dates" - {
+        testToJsAndBack[LocalDateTime](LocalDateTime.of(1969, DECEMBER, 31, 23, 59))
+        testToJsAndBack[LocalDateTime](LocalDateTime.of(1969, DECEMBER, 31, 0, 0))
+        testToJsAndBack[LocalDateTime](LocalDateTime.of(1960, MAY, 1, 8, 15))
+      }
+      "epoch" - {
+        testToJsAndBack[LocalDateTime](LocalDateTime.of(1970, JANUARY, 1, 0, 0))
+      }
+      "post-2038 dates" - {
+        testToJsAndBack[LocalDateTime](LocalDateTime.of(2050, JANUARY, 1, 12, 30))
+        testToJsAndBack[LocalDateTime](LocalDateTime.of(2100, JUNE, 15, 23, 59))
+      }
+      "preserves lexicographical ordering" - {
+        val sortedDates = Seq(
+          LocalDateTime.of(1960, MAY, 1, 8, 15),
+          LocalDateTime.of(1969, DECEMBER, 31, 0, 0),
+          LocalDateTime.of(1969, DECEMBER, 31, 23, 59),
+          LocalDateTime.of(1970, JANUARY, 1, 0, 0),
+          LocalDateTime.of(2022, MARCH, 13, 12, 13),
+          LocalDateTime.of(2050, JANUARY, 1, 12, 30),
+          LocalDateTime.of(2100, JUNE, 15, 23, 59),
+        )
+        val encoded = sortedDates.map(Scala2Js.toJs(_).asInstanceOf[String])
+        encoded ==> encoded.sorted
+      }
     }
 
     "JsClock calibration" - {
