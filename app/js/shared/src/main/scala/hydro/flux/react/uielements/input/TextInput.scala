@@ -1,5 +1,6 @@
 package hydro.flux.react.uielements.input
 
+import hydro.common.BrowserUtils
 import hydro.common.JsLoggingUtils.LogExceptionsCallback
 import hydro.common.JsLoggingUtils.logExceptions
 import hydro.flux.react.HydroReactComponent
@@ -13,6 +14,7 @@ import org.scalajs.dom.console
 import org.scalajs.dom.html
 
 import scala.collection.immutable.Seq
+import scala.scalajs.js
 
 object TextInput extends HydroReactComponent {
 
@@ -105,6 +107,9 @@ object TextInput extends HydroReactComponent {
         ^.tpe := "text",
         ^.name := props.name,
         ^^.classes(props.classes),
+        ^^.ifThen(BrowserUtils.isMobileOrTablet) {
+          ^.style := js.Dictionary("fontSize" -> "16px")
+        },
         ^.value := state.value,
         ^.placeholder := props.placeholder,
         ^.onChange ==> { (e: ReactEventFromInput) =>
