@@ -195,6 +195,25 @@ class JvmEntityAccessBaseTest extends HookedSpecification {
         allEntityModifications() mustEqual initialModifications
       }
     }
+
+    "Propagates DB write failure, keeps cache consistent, and does not poison dedup cache" in new WithApplication {
+      val sharedId = EntityModification.generateRandomId()
+      val invalidUser = testUser.copy(idOption = Some(sharedId), loginName = null)
+      val validUser = testUser.copy(idOption = Some(sharedId), loginName = "recovered_user")
+
+      entityAccess.persistEntityModifications(EntityModification.Add(invalidUser)) must throwA[Exception]
+
+      assertPersistedUsersEqual()
+      allEntityModifications() must beEmpty
+      entityAccess.checkConsistentCaches()
+
+      // Retrying with the same entity ID must succeed because failed writes are not recorded as seen
+      entityAccess.persistEntityModifications(EntityModification.Add(validUser))
+
+      assertPersistedUsersEqual(validUser)
+      allEntityModifications().size mustEqual 1
+      entityAccess.checkConsistentCaches()
+    }
   }
 
   private def assertPersistedUsersEqual(users: User*) = {
