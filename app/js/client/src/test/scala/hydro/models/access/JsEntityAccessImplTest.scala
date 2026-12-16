@@ -186,6 +186,34 @@ object JsEntityAccessImplTest extends TestSuite {
         await(entityAccess.persistModifications(Seq(testModificationB)))
         listener.modifications ==> Seq(Seq(testModificationB))
       }
+
+      "AsyncEntityDerivedStateStore recovers after calculateState() fails" - async {
+        val fakeEntityAccess = new hydro.common.testing.FakeJsEntityAccess()
+        var shouldFail = true
+        var attempts = 0
+        val store = new hydro.flux.stores.AsyncEntityDerivedStateStore[Int]()(fakeEntityAccess) {
+          override protected def calculateState(): Future[Int] = {
+            attempts += 1
+            if (shouldFail) {
+              shouldFail = false
+              Future.failed(new RuntimeException("transient query failure"))
+            } else {
+              Future.successful(attempts)
+            }
+          }
+          override protected def modificationImpactsState(
+              entityModification: EntityModification,
+              state: Int,
+          ): Boolean = true
+        }
+
+        val stateFuture = store.stateFuture
+        await(Awaiter.expectEventually.equal(attempts, 1))
+
+        // Trigger another modification; store must retry instead of crashing on stateUpdateInFlight
+        fakeEntityAccess.addRemoteModifications(Seq(testModificationA))
+        await(stateFuture) ==> 2
+      }
     }
   }
 
