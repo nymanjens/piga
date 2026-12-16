@@ -172,13 +172,17 @@ final class HybridRemoteDatabaseProxy(futureLocalDatabase: FutureLocalDatabase)(
               console.log(s"  [permanent push client] ${modifications.size} remote modifications received")
               if (modifications.nonEmpty) {
                 await(entitySyncLogic.handleEntityModificationUpdate(modifications, localDatabase))
-                await(localDatabase.removePendingModifications(modifications))
+                await(localDatabase.removePendingModifications(modifications).map(_ => (): Unit))
                 await(
-                  localDatabase.setSingletonValue(NextUpdateTokenKey, modificationsWithToken.nextUpdateToken)
+                  localDatabase
+                    .setSingletonValue(NextUpdateTokenKey, modificationsWithToken.nextUpdateToken)
+                    .map(_ => (): Unit)
                 )
-                await(localDatabase.save())
               }
               await(maybeNewEntityModificationsListener(modifications))
+              if (modifications.nonEmpty) {
+                await(localDatabase.save())
+              }
             },
         )
         await(permanentPushClient.firstMessageWasProcessedFuture)
