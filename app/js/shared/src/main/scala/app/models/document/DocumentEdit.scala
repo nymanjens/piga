@@ -68,8 +68,10 @@ object DocumentEdit {
         removedTasksIds = this.removedTasksIds ++ that.removedTasksIds.filterNot(overlappingTaskIds),
         addedTasks = this.addedTasks.filterNot(t => overlappingTaskIds contains t.id) ++ that.addedTasks,
         taskUpdatesById = {
-          for ((id, updates) <- (this.taskUpdates ++ that.taskUpdates).groupBy(_.id))
-            yield id -> updates.reduce(_ mergedWith _)
+          for {
+            (id, updates) <- (this.taskUpdates ++ that.taskUpdates).groupBy(_.id)
+            if !(overlappingTaskIds contains id)
+          } yield id -> updates.reduce(_ mergedWith _)
         },
       )
     }
