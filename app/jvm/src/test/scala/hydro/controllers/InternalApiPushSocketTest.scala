@@ -34,6 +34,7 @@ import play.api.Configuration
 import play.api.Environment
 import play.api.mvc.ControllerComponents
 import play.api.test._
+import play.api.test.Helpers._
 
 import scala.collection.immutable.Seq
 import scala.collection.mutable
@@ -80,6 +81,24 @@ class InternalApiPushSocketTest extends HookedSpecification {
   }
 
   "InternalApi WebSockets" should {
+    "return 401 Unauthorized when unauthenticated" in new WithApplication {
+      val cc = Helpers.stubControllerComponents()
+      val controller = createInternalApi(cc)
+      val token = toUpdateToken(baseInstant)
+
+      val unauthPush = Helpers.await(
+        controller.hydroPushSocketWebsocket(token)(FakeRequest(GET, s"/websocket/hydropush/$token/"))
+      )
+      unauthPush must beLeft
+      unauthPush.left.get.header.status mustEqual UNAUTHORIZED
+
+      val unauthApi = Helpers.await(
+        controller.scalaJsApiWebsocket(FakeRequest(GET, "/websocket/scalajsapi/"))
+      )
+      unauthApi must beLeft
+      unauthApi.left.get.header.status mustEqual UNAUTHORIZED
+    }
+
     "stream initial snapshot, heartbeats, and live entity modifications together in Akka Streams" in
       new WithApplication {
         implicit val mat = app.materializer

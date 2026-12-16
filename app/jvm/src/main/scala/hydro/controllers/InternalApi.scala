@@ -31,6 +31,7 @@ import play.api.i18n.MessagesApi
 import play.api.mvc._
 
 import scala.collection.immutable.Seq
+import scala.concurrent.Future
 import scala.concurrent.duration._
 
 final class InternalApi @Inject() (implicit
@@ -59,21 +60,36 @@ final class InternalApi @Inject() (implicit
     Ok(bytes)
   }
 
-  def scalaJsApiWebsocket = WebSocket.accept[Array[Byte], Array[Byte]] { request =>
-    implicit val user = AuthenticatedAction.requireAuthenticatedUser(request)
+  def scalaJsApiWebsocket = WebSocket.acceptOrResult[Array[Byte], Array[Byte]] { request =>
+    Future.successful {
+      AuthenticatedAction.getAuthenticatedUser(request) match {
+        case None =>
+          Left(Results.Unauthorized)
+        case Some(user) =>
+          implicit val implicitUser: User = user
+          Right(
+            Flow[Array[Byte]].map { requestBytes =>
+              val apiRequest = Unpickle[ScalaJsApiRequest].fromBytes(ByteBuffer.wrap(requestBytes))
 
-    Flow[Array[Byte]].map { requestBytes =>
-      val apiRequest = Unpickle[ScalaJsApiRequest].fromBytes(ByteBuffer.wrap(requestBytes))
-
-      doScalaJsApiCall(apiRequest.path, apiRequest.args)
+              doScalaJsApiCall(apiRequest.path, apiRequest.args)
+            }
+          )
+      }
     }
   }
 
-  def hydroPushSocketWebsocket(updateToken: UpdateToken) = WebSocket.accept[Array[Byte], Array[Byte]] {
-    request =>
-      implicit val user = AuthenticatedAction.requireAuthenticatedUser(request)
-      buildHydroPushSocketFlow(updateToken)
-  }
+  def hydroPushSocketWebsocket(updateToken: UpdateToken) =
+    WebSocket.acceptOrResult[Array[Byte], Array[Byte]] { request =>
+      Future.successful {
+        AuthenticatedAction.getAuthenticatedUser(request) match {
+          case None =>
+            Left(Results.Unauthorized)
+          case Some(user) =>
+            implicit val implicitUser: User = user
+            Right(buildHydroPushSocketFlow(updateToken))
+        }
+      }
+    }
 
   private[controllers] def buildHydroPushSocketFlow(
       updateToken: UpdateToken,
