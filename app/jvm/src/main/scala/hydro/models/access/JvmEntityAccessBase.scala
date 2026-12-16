@@ -192,15 +192,13 @@ abstract class JvmEntityAccessBase(implicit clock: Clock) extends EntityAccess {
           if (eclipsedByExistingModification(modification, existingModifications)) {
             println(s"  Note: Modification marked as duplicate: modification = $modification")
           } else {
-            existingModifications += modification
-
-            // Apply modification
+            // Build entity mutation DBIO action
             val entityType = modification.entityType
-            modification match {
+            val entityWriteAction: DBIO[Any] = modification match {
               case EntityModification.Add(entity) =>
-                getManager(entityType).addNew(entityType.checkRightType(entity))
+                getManager(entityType).addNewAction(entityType.checkRightType(entity))
               case EntityModification.Update(entity) =>
-                def updateInner[E <: entityType.get with UpdatableEntity] = {
+                def updateInner[E <: entityType.get with UpdatableEntity]: DBIO[Any] = {
                   implicit val castEntityType = entityType.asInstanceOf[EntityType[E]]
                   val maybeExistingEntity = DbResultSet
                     .fromExecutor(inMemoryEntityDatabase.queryExecutor[E])
@@ -209,19 +207,20 @@ abstract class JvmEntityAccessBase(implicit clock: Clock) extends EntityAccess {
                   maybeExistingEntity match {
                     case Some(existingEntity) =>
                       val mergedEntity = UpdatableEntity.merge(existingEntity, entity.asInstanceOf[E])
-                      getManager(castEntityType).updateIfExists(mergedEntity)
+                      getManager(castEntityType).updateIfExistsAction(mergedEntity)
                     case None => // Do nothing (don't upsert)
+                      DBIO.successful((): Unit)
                   }
                 }
                 updateInner
               case EntityModification.Remove(entityId) =>
-                getManager(entityType).removeIfExists(entityId)
+                getManager(entityType).removeIfExistsAction(entityId)
             }
 
-            // Add modification
-            SlickEntityManager
+            // Build modification log DBIO action
+            val modificationLogAction: DBIO[Unit] = SlickEntityManager
               .forType[EntityModificationEntity]
-              .addNew(
+              .addNewAction(
                 EntityModificationEntity(
                   idOption = Some(EntityModification.generateRandomId()),
                   userId = user.id,
@@ -230,8 +229,12 @@ abstract class JvmEntityAccessBase(implicit clock: Clock) extends EntityAccess {
                 )
               )
 
-            inMemoryEntityDatabase.update(modification)
+            // Persist entity mutation and modification log atomically
+            dbRun(DBIO.seq(entityWriteAction, modificationLogAction).transactionally)
 
+            // Update in-memory state and publish only after DB transaction commits
+            existingModifications += modification
+            inMemoryEntityDatabase.update(modification)
             modificationBundler.addModificationAndMaybeTrigger(modification)
           }
         }
