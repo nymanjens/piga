@@ -284,12 +284,7 @@ private final class LocalDatabaseImpl(implicit
                   )) ++
                 Seq(
                   addSingletonCollectionOperation(),
-                  WriteOperation.AddCollection(
-                    pendingModificationsCollectionName,
-                    uniqueIndices = Seq("id"),
-                    indices = Seq(),
-                    broadcastWriteOperations = true,
-                  ),
+                  addPendingModificationsCollectionOperation(),
                 ) ++
                 Option(alsoSetSingleton).map { case (key, value) =>
                   implicit val converter = key.valueConverter
@@ -304,6 +299,11 @@ private final class LocalDatabaseImpl(implicit
     }
 
   override def registerPendingModificationsListener(listener: PendingModificationsListener): Unit = {
+    // Ensure the worker knows to broadcast writes on `pendingModifications` even when loaded from an
+    // existing IndexedDB snapshot (where resetAndInitialize() was not called).
+    serializingWriteQueue.schedule {
+      webWorker.applyWriteOperations(Seq(addPendingModificationsCollectionOperation()))
+    }
     webWorker.registerListener(new LocalDatabaseWebWorkerApi.ForClient.Listener {
       override def onWriteOperationsDone(writeOperations: Seq[WriteOperation]): Unit = {
         writeOperations.collect {
@@ -335,6 +335,15 @@ private final class LocalDatabaseImpl(implicit
       uniqueIndices = Seq("id"),
       indices = Seq(),
       broadcastWriteOperations = false,
+    )
+  }
+
+  private def addPendingModificationsCollectionOperation(): WriteOperation = {
+    WriteOperation.AddCollection(
+      pendingModificationsCollectionName,
+      uniqueIndices = Seq("id"),
+      indices = Seq(),
+      broadcastWriteOperations = true,
     )
   }
 }

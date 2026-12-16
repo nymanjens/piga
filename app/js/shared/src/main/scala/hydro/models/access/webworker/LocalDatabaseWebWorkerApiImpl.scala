@@ -135,15 +135,15 @@ private[webworker] final class LocalDatabaseWebWorkerApiImpl extends LocalDataba
             }
 
           case AddCollection(collectionName, uniqueIndices, indices, broadcastWriteOperations) =>
+            if (broadcastWriteOperations) {
+              collectionsToBroadcast.add(collectionName)
+            }
             if (currentLokiDb.getCollection(collectionName).isEmpty) {
               currentLokiDb.addCollection(
                 collectionName,
                 uniqueIndices = uniqueIndices,
                 indices = indices,
               )
-              if (broadcastWriteOperations) {
-                collectionsToBroadcast.add(collectionName)
-              }
               true
             } else {
               false
