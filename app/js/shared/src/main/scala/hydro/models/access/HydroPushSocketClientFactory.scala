@@ -18,6 +18,7 @@ import hydro.common.time.Clock
 import hydro.common.time.JavaTimeImplicits._
 import hydro.common.websocket.WebsocketClient
 import org.scalajs.dom
+import org.scalajs.dom.raw.Event
 
 import scala.async.Async.async
 import scala.async.Async.await
@@ -62,6 +63,23 @@ final class HydroPushSocketClientFactory(implicit clock: Clock) {
       openWebsocketClient(updateToken)
     )
 
+    private val wakeupListener: js.Function1[Event, Unit] = _ =>
+      logExceptions {
+        onWakeupOrFocus()
+      }
+    private val visibilityChangeListener: js.Function1[Event, Unit] = _ =>
+      logExceptions {
+        val isHidden =
+          dom.document.asInstanceOf[js.Dynamic].hidden.asInstanceOf[js.UndefOr[Boolean]].getOrElse(false)
+        if (!isHidden) {
+          onWakeupOrFocus()
+        }
+      }
+
+    dom.window.addEventListener("online", wakeupListener)
+    dom.window.addEventListener("focus", wakeupListener)
+    dom.window.addEventListener("pageshow", wakeupListener)
+    dom.document.addEventListener("visibilitychange", visibilityChangeListener)
     startCheckingLastPacketTimeNotTooLongAgo()
 
     def firstMessageWasProcessedFuture: Future[Unit] = firstMessageWasProcessedPromise.future
@@ -75,6 +93,37 @@ final class HydroPushSocketClientFactory(implicit clock: Clock) {
       val oldHandle = activeHandle
       activeHandle = None
       oldHandle.foreach(_.close())
+
+      dom.window.removeEventListener("online", wakeupListener)
+      dom.window.removeEventListener("focus", wakeupListener)
+      dom.window.removeEventListener("pageshow", wakeupListener)
+      dom.document.removeEventListener("visibilitychange", visibilityChangeListener)
+    }
+
+    private def onWakeupOrFocus(): Unit = {
+      if (isClosed) {
+        return
+      }
+
+      activeHandle match {
+        case None =>
+          openWebsocketIfEmpty()
+
+        case Some(handle) =>
+          val staleThreshold = java.time.Duration.ofSeconds(7)
+          val now = clock.nowInstant
+          if (handle.openFuture.value.exists(_.isFailure)) {
+            forceReconnect("wakeup with failed WebSocket")
+          } else if (!handle.openFuture.isCompleted && (now - lastStartToOpenTime) > staleThreshold) {
+            forceReconnect("wakeup with stuck CONNECTING WebSocket")
+          } else if (
+            handle.openFuture.isCompleted &&
+            (now - lastPacketTime) > staleThreshold &&
+            (now - lastStartToOpenTime) > staleThreshold
+          ) {
+            forceReconnect("wakeup with stale WebSocket")
+          }
+      }
     }
 
     private def forceReconnect(reason: String): Unit = {
