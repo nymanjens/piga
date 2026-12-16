@@ -111,6 +111,24 @@ class AuthSlidingSessionTest extends HookedSpecification {
     result.newSession.get.isEmpty mustEqual true
   }
 
+  "StandardActions.validateApplicationSecret uses constant-time check and does not leak secret" in {
+    val config: Configuration = Configuration("play.http.secret.key" -> "super-secret-value-123")
+
+    StandardActions.validateApplicationSecret("super-secret-value-123")(config)
+
+    val thrown =
+      try {
+        StandardActions.validateApplicationSecret("wrong-attempt-456")(config)
+        failure("Expected IllegalArgumentException")
+        ""
+      } catch {
+        case e: IllegalArgumentException => e.getMessage
+      }
+    thrown must contain("Invalid application secret")
+    thrown must not(contain("super-secret-value-123"))
+    thrown must not(contain("wrong-attempt-456"))
+  }
+
   "Auth.amILoggedIn refreshes session at most once per day and ignores unauthenticated requests" in
     new WithApplication {
       implicit val mat = app.materializer

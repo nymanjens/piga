@@ -14,6 +14,8 @@ import play.api.i18n.I18nSupport
 import play.api.i18n.MessagesApi
 import play.api.mvc._
 
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.time.Duration
 
 final class StandardActions @Inject() (implicit
@@ -46,7 +48,7 @@ final class StandardActions @Inject() (implicit
   }
 
   def databaseSchema(applicationSecret: String) = Action { implicit request =>
-    validateApplicationSecret(applicationSecret)
+    StandardActions.validateApplicationSecret(applicationSecret)
 
     val schema = entityAccess.getDatabaseSchemaAsStrings().mkString("\n\n")
 
@@ -55,7 +57,7 @@ final class StandardActions @Inject() (implicit
 
   def clearOldEntityModifications(dryOrWetRun: String, applicationSecret: String) = Action {
     implicit request =>
-      validateApplicationSecret(applicationSecret)
+      StandardActions.validateApplicationSecret(applicationSecret)
 
       val cutoffTime = clock.nowInstant.minus(Duration.ofDays(182))
 
@@ -87,12 +89,20 @@ final class StandardActions @Inject() (implicit
       )
   }
 
-  // ********** private helper methods ********** //
-  private def validateApplicationSecret(applicationSecret: String): Unit = {
+}
+
+object StandardActions {
+
+  def validateApplicationSecret(
+      applicationSecret: String
+  )(implicit playConfiguration: play.api.Configuration): Unit = {
     val realApplicationSecret: String = playConfiguration.get[String]("play.http.secret.key")
     require(
-      applicationSecret == realApplicationSecret,
-      s"Invalid application secret. Found '$applicationSecret' but should be '$realApplicationSecret'",
+      MessageDigest.isEqual(
+        applicationSecret.getBytes(StandardCharsets.UTF_8),
+        realApplicationSecret.getBytes(StandardCharsets.UTF_8),
+      ),
+      "Invalid application secret",
     )
   }
 }

@@ -373,11 +373,7 @@ final class ExternalApi @Inject() (implicit
   }
 
   private def validateApplicationSecret(applicationSecret: String): Unit = {
-    val realApplicationSecret: String = playConfiguration.get[String]("play.http.secret.key")
-    require(
-      applicationSecret == realApplicationSecret,
-      s"Invalid application secret. Found '$applicationSecret' but should be '$realApplicationSecret'",
-    )
+    hydro.controllers.StandardActions.validateApplicationSecret(applicationSecret)
   }
 
   private def toJson(tasks: Seq[TaskEntity]): String = {
