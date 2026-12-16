@@ -69,7 +69,7 @@ abstract class JvmEntityAccessBase(implicit clock: Clock) extends EntityAccess {
   }
 
   def persistEntityModifications(modifications: Seq[EntityModification])(implicit user: User): Unit = {
-    Await.ready(persistEntityModificationsAsync(modifications), scala.concurrent.duration.Duration.Inf)
+    Await.result(persistEntityModificationsAsync(modifications), scala.concurrent.duration.Duration.Inf)
   }
 
   def persistEntityModificationsAsync(
