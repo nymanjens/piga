@@ -2,6 +2,7 @@ package hydro.models.access.webworker
 
 import app.common.testing.TestObjects._
 import app.scala2js.AppConverters._
+import hydro.common.testing.Awaiter
 import hydro.models.access.LocalDatabaseImpl
 import hydro.models.access.LocalDatabaseImpl.SecondaryIndexFunction
 import hydro.models.access.PendingModificationsListener
@@ -148,6 +149,64 @@ object LocalDatabaseWebWorkerApiImplTest extends TestSuite {
       }
     }
 
+    "LocalDatabaseWebWorkerApiMultiDbImpl" - {
+      "caches Future[ForServer] without double-loading and preserves dirty collections written during save" - async {
+        var createdCount = 0
+        val createdDbs = mutable.Buffer[FakeCollectionDb]()
+        val multiDb = new LocalDatabaseWebWorkerApiMultiDbImpl(createCollectionDb = () => {
+          createdCount += 1
+          val db = new FakeCollectionDb()
+          createdDbs += db
+          db
+        })
+        await(
+          multiDb.createIfNecessary(
+            dbName = "test-multi-db",
+            inMemory = true,
+            separateDbPerCollection = true,
+          )
+        )
+
+        // Fire two concurrent queries for the same collection before createIfNecessary resolves
+        val q1 = multiDb.executeCountQuery(LokiQuery(collectionName = "tasks"))
+        val q2 = multiDb.executeCountQuery(LokiQuery(collectionName = "tasks"))
+        await(Awaiter.expectEventually.equal(createdCount, 1))
+
+        val tasksDb = createdDbs.head
+        tasksDb.createPromise.success((): Unit)
+        await(Future.sequence(Seq(q1, q2))) ==> Seq(0, 0)
+        createdCount ==> 1
+
+        // Write once, start saveDatabase() (paused), write again during save
+        await(
+          multiDb
+            .applyWriteOperations(
+              Seq(WriteOperation.Insert("tasks", js.Dictionary[js.Any]("id" -> "1")))
+            )
+            .map(_ => (): Unit)
+        )
+        val save1 = multiDb.saveDatabase()
+        await(Awaiter.expectEventually.equal(tasksDb.savePromises.size, 1))
+
+        // Concurrent write while save1 is in flight marks "tasks" dirty again
+        await(
+          multiDb
+            .applyWriteOperations(
+              Seq(WriteOperation.Insert("tasks", js.Dictionary[js.Any]("id" -> "2")))
+            )
+            .map(_ => (): Unit)
+        )
+        tasksDb.savePromises.head.success((): Unit)
+        await(save1)
+
+        // A second saveDatabase() MUST still save "tasks" because of the write during save1
+        val save2 = multiDb.saveDatabase()
+        await(Awaiter.expectEventually.equal(tasksDb.savePromises.size, 2))
+        tasksDb.savePromises(1).success((): Unit)
+        await(save2)
+      }
+    }
+
     "LocalDatabaseImpl" - {
       "batches Update lookups per entityType and registers pendingModifications broadcast collection" - async {
         val fakeClient = new FakeWebWorkerClient()
@@ -185,6 +244,36 @@ object LocalDatabaseWebWorkerApiImplTest extends TestSuite {
         } ==> true
       }
     }
+  }
+
+  private final class FakeCollectionDb extends LocalDatabaseWebWorkerApi.ForServer {
+    val createPromise: Promise[Unit] = Promise()
+    val savePromises: mutable.Buffer[Promise[Unit]] = mutable.Buffer()
+
+    override def createIfNecessary(
+        dbName: String,
+        inMemory: Boolean,
+        separateDbPerCollection: Boolean,
+    ): Future[Unit] = createPromise.future
+
+    override def executeDataQuery(lokiQuery: LokiQuery): Future[Seq[js.Dictionary[js.Any]]] =
+      Future.successful(Seq())
+
+    override def executeCountQuery(lokiQuery: LokiQuery): Future[Int] =
+      Future.successful(0)
+
+    override def applyWriteOperations(operations: Seq[WriteOperation]): Future[Boolean] =
+      Future.successful(true)
+
+    override def saveDatabase(): Future[Unit] = {
+      val p = Promise[Unit]()
+      savePromises += p
+      p.future
+    }
+
+    override private[webworker] def getWriteOperationsToBroadcast(
+        operations: Seq[WriteOperation]
+    ): Seq[WriteOperation] = Seq()
   }
 
   private final class FakeWebWorkerClient extends LocalDatabaseWebWorkerApi.ForClient {
