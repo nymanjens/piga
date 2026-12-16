@@ -27,6 +27,7 @@ import scala.concurrent.Future
 import scala.concurrent.Promise
 import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
 import scala.scalajs.js
+import scala.util.control.NonFatal
 
 /** RemoteDatabaseProxy implementation that queries the remote back-end directly until LocalDatabase is ready */
 final class HybridRemoteDatabaseProxy(futureLocalDatabase: FutureLocalDatabase)(implicit
@@ -100,11 +101,17 @@ final class HybridRemoteDatabaseProxy(futureLocalDatabase: FutureLocalDatabase)(
         val serverUpdated =
           apiClient.persistEntityModifications(modifications, waitUntilQueryReflectsModifications = true)
 
-        // Apply changes to local database, but don't wait for it
+        // Apply changes to local database once it finishes loading. Only mark them pending if the server
+        // persistence call failed; never mark already-persisted startup edits as pending.
         futureLocalDatabase.scheduleUpdateAtEnd(localDatabase =>
           async {
+            val serverSucceeded = await(
+              serverUpdated.map(_ => true).recover { case NonFatal(_) => false }
+            )
             await(entitySyncLogic.handleEntityModificationUpdate(modifications, localDatabase))
-            await(localDatabase.addPendingModifications(modifications))
+            if (!serverSucceeded) {
+              await(localDatabase.addPendingModifications(modifications).map(_ => (): Unit))
+            }
             await(localDatabase.save())
           }
         )
