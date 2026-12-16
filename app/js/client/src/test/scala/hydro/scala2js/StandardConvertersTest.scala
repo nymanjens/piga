@@ -149,6 +149,18 @@ object StandardConvertersTest extends TestSuite {
       assert(shiftedBackward < -3590000L && shiftedBackward > -3610000L)
     }
 
+    "EntityModification.pseudoUniqueIdentifier" - {
+      // Find a modification with a negative hashCode so sign extension would corrupt the upper 32 bits
+      val negativeHashMod = (1L to 1000L).iterator
+        .map(id => EntityModification.Remove[User](id))
+        .find(_.hashCode() < 0)
+        .get
+      val upper32 = (negativeHashMod.pseudoUniqueIdentifier >>> 32).toInt
+      val lower32 = negativeHashMod.pseudoUniqueIdentifier.toInt
+      upper32 ==> negativeHashMod.entityId.hashCode()
+      lower32 ==> negativeHashMod.hashCode()
+    }
+
     "InstantConverter" - {
       testToJsAndBack[Instant](testInstant)
     }
