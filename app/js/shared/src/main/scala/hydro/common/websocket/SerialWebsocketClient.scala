@@ -32,7 +32,11 @@ private[websocket] final class SerialWebsocketClient(websocketPath: String) {
     // Wait for the previous request to settle (even if it failed) before opening/sending on the socket
     val waitForPrevious: Future[Unit] = lastMessagePromise match {
       case Some(previousPromise) =>
-        previousPromise.future.map(_ => (): Unit).recover { case NonFatal(_) => (): Unit }
+        previousPromise.future.map(_ => (): Unit).recover { case NonFatal(e) =>
+          console.log(s"  [$name] Previous request failed while waiting to send next request: $e")
+          e.printStackTrace()
+          (): Unit
+        }
       case None =>
         Future.successful((): Unit)
     }

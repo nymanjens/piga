@@ -101,6 +101,7 @@ object Publishers {
                 transform(value)
               } catch {
                 case NonFatal(e) =>
+                  logger.warn("Push stream transform failed; cancelling upstream subscription", e)
                   failure = Some(e)
                   cancelled = true
                   queue.clear()

@@ -9,6 +9,7 @@ import hydro.common.Listenable
 import hydro.common.Listenable.WritableListenable
 import hydro.models.Entity
 import hydro.models.access.JsEntityAccess.Listener
+import org.scalajs.dom.console
 
 import scala.async.Async.async
 import scala.async.Async.await
@@ -155,7 +156,11 @@ class JsEntityAccessImpl()(implicit
       Future.successful((): Unit)
     } else {
       Future
-        .sequence(queryBlockingFutures.toVector.map(_.recover { case NonFatal(_) => (): Unit }))
+        .sequence(queryBlockingFutures.toVector.map(_.recover { case NonFatal(t) =>
+          console.log(s"  Ignoring failed query-blocking future while awaiting: $t")
+          t.printStackTrace()
+          (): Unit
+        }))
         .map(_ => (): Unit)
     }
   }

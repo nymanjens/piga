@@ -36,7 +36,9 @@ private[worker] object SharedWorkerFacadeImpl extends JsWorkerClientFacade with 
           worker.port.postMessage(disconnectControlMessage)
           worker.port.close()
         } catch {
-          case NonFatal(_) =>
+          case NonFatal(e) =>
+            println(s"  Failed to disconnect SharedWorker port: $e")
+            e.printStackTrace()
         }
       }
     }
@@ -70,7 +72,9 @@ private[worker] object SharedWorkerFacadeImpl extends JsWorkerClientFacade with 
       try {
         port.close()
       } catch {
-        case NonFatal(_) =>
+        case NonFatal(e) =>
+          println(s"  Failed to close SharedWorker port: $e")
+          e.printStackTrace()
       }
     }
 
@@ -82,7 +86,9 @@ private[worker] object SharedWorkerFacadeImpl extends JsWorkerClientFacade with 
           try {
             senderPort.postMessage(message = response.response)
           } catch {
-            case NonFatal(_) =>
+            case NonFatal(e) =>
+              println(s"  Failed to post response to SharedWorker port; removing port: $e")
+              e.printStackTrace()
               removeAndClosePort(senderPort)
           }
 
@@ -94,7 +100,9 @@ private[worker] object SharedWorkerFacadeImpl extends JsWorkerClientFacade with 
               try {
                 port.postMessage(response.responseToBroadcastToOtherPorts)
               } catch {
-                case NonFatal(_) =>
+                case NonFatal(e) =>
+                  println(s"  Failed to broadcast response to SharedWorker port; removing port: $e")
+                  e.printStackTrace()
                   removeAndClosePort(port)
               }
             }

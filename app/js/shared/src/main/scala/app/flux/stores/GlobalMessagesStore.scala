@@ -127,6 +127,7 @@ final class GlobalMessagesStore(implicit
       }
       .recover { case NonFatal(e) =>
         dom.console.log(s"  Failed to check logged-in state: $e")
+        e.printStackTrace()
       }
   }
 }

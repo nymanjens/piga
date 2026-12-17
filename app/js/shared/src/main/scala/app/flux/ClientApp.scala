@@ -60,6 +60,9 @@ object ClientApp {
             serverInstant = serverInstant,
             localReferenceInstant = estimatedLocalInstant,
           )
+        }.failed.foreach { t =>
+          console.log(s"  Failed to calibrate clock against server UpdateToken: $t")
+          t.printStackTrace()
         }
 
         try {
