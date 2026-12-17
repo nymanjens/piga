@@ -56,7 +56,7 @@ lazy val client: Project = (project in file("app/js/client"))
     // scalajs-bundler NPM packages
     Compile / npmDependencies ++= BuildSettings.npmDependencies(baseDirectory.value / "../../.."),
     // Custom webpack config
-    Test / webpackConfigFile := None,
+    Test / webpackConfigFile := Some(baseDirectory.value / "../webpack.test.js"),
     fastOptJS / webpackConfigFile := Some(baseDirectory.value / "../webpack.dev.js"),
     fullOptJS / webpackConfigFile := Some(baseDirectory.value / "../webpack.prod.js"),
     // Enable faster builds when developing
