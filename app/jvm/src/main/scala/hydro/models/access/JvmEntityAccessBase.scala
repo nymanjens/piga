@@ -130,20 +130,8 @@ abstract class JvmEntityAccessBase(implicit clock: Clock) extends EntityAccess {
 
   // ********** Private inner types ********** //
   private object EntityModificationAsyncProcessor {
-    private val maxCachedAddsAndRemoves = 10000
-
-    // Bounded LRU cache of committed Add/Remove keys, only accessed on `singleThreadedExecutor`
-    private val alreadySeenAddsAndRemoves
-        : java.util.LinkedHashMap[JvmEntityAccessBase.AddOrRemoveKey, java.lang.Boolean] =
-      new java.util.LinkedHashMap[JvmEntityAccessBase.AddOrRemoveKey, java.lang.Boolean](
-        16,
-        0.75f,
-        /* accessOrder = */ true,
-      ) {
-        override protected def removeEldestEntry(
-            eldest: java.util.Map.Entry[JvmEntityAccessBase.AddOrRemoveKey, java.lang.Boolean]
-        ): Boolean = size() > maxCachedAddsAndRemoves
-      }
+    // Only accessed on `singleThreadedExecutor`
+    private val alreadySeenAddsAndRemoves: mutable.Set[EntityModification] = mutable.Set()
 
     private val singleThreadedExecutor =
       ExecutionContext.fromExecutorService(Executors.newSingleThreadExecutor())
@@ -155,22 +143,6 @@ abstract class JvmEntityAccessBase(implicit clock: Clock) extends EntityAccess {
         Future(processSync(modifications))(singleThreadedExecutor)
       }
     }
-
-    private def addOrRemoveKey(
-        modification: EntityModification
-    ): Option[JvmEntityAccessBase.AddOrRemoveKey] =
-      modification match {
-        case _: EntityModification.Add[_] =>
-          Some(
-            JvmEntityAccessBase.AddOrRemoveKey(modification.entityType, modification.entityId, isAdd = true)
-          )
-        case _: EntityModification.Remove[_] =>
-          Some(
-            JvmEntityAccessBase.AddOrRemoveKey(modification.entityType, modification.entityId, isAdd = false)
-          )
-        case _: EntityModification.Update[_] =>
-          None
-      }
 
     private def processSync(modifications: Seq[EntityModification])(implicit user: User): Unit =
       logExceptions {
@@ -193,9 +165,7 @@ abstract class JvmEntityAccessBase(implicit clock: Clock) extends EntityAccess {
           }
         }
 
-        val unseenModifications = modifications.filterNot { m =>
-          addOrRemoveKey(m).exists(alreadySeenAddsAndRemoves.containsKey)
-        }
+        val unseenModifications = modifications.filterNot(alreadySeenAddsAndRemoves)
         if (unseenModifications.nonEmpty) {
           val existingModifications: mutable.Set[EntityModification] =
             mutable.Set() ++
@@ -221,9 +191,8 @@ abstract class JvmEntityAccessBase(implicit clock: Clock) extends EntityAccess {
           )
 
           for (modification <- unseenModifications) {
-            val maybeKey = addOrRemoveKey(modification)
             if (
-              maybeKey.exists(alreadySeenAddsAndRemoves.containsKey) ||
+              alreadySeenAddsAndRemoves.contains(modification) ||
               eclipsedByExistingModification(modification, existingModifications)
             ) {
               println(s"  Note: Modification marked as duplicate: modification = $modification")
@@ -270,7 +239,12 @@ abstract class JvmEntityAccessBase(implicit clock: Clock) extends EntityAccess {
 
               // Update in-memory state and publish only after DB transaction commits
               existingModifications += modification
-              maybeKey.foreach(key => alreadySeenAddsAndRemoves.put(key, java.lang.Boolean.TRUE))
+              if (
+                modification.isInstanceOf[EntityModification.Add[_]] ||
+                modification.isInstanceOf[EntityModification.Remove[_]]
+              ) {
+                alreadySeenAddsAndRemoves += modification
+              }
               inMemoryEntityDatabase.update(modification)
               modificationBundler.addModificationAndMaybeTrigger(modification)
             }
@@ -301,7 +275,4 @@ abstract class JvmEntityAccessBase(implicit clock: Clock) extends EntityAccess {
       }
     }
   }
-}
-private object JvmEntityAccessBase {
-  final case class AddOrRemoveKey(entityType: EntityType.any, entityId: Long, isAdd: Boolean)
 }
