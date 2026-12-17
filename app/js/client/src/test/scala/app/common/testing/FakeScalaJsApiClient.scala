@@ -24,6 +24,7 @@ final class FakeScalaJsApiClient extends ScalaJsApiClient {
   private val upsertedUserPrototypes: mutable.Buffer[UserPrototype] = mutable.Buffer()
   private val _persistCalls: mutable.Buffer[(Seq[EntityModification], Boolean)] = mutable.Buffer()
   private var failPersistWith: Option[Throwable] = None
+  private var persistGate: Option[Future[Unit]] = None
 
   // **************** Implementation of ScalaJsApiClient trait ****************//
   override def getInitialData() = ???
@@ -44,11 +45,15 @@ final class FakeScalaJsApiClient extends ScalaJsApiClient {
       waitUntilQueryReflectsModifications: Boolean,
   ) = {
     _persistCalls += ((modifications, waitUntilQueryReflectsModifications))
-    failPersistWith match {
+    def finish(): Future[Unit] = failPersistWith match {
       case Some(err) => Future.failed(err)
       case None =>
         modificationsBuffer.addModifications(modifications)
         Future.successful((): Unit)
+    }
+    persistGate match {
+      case Some(gate) => gate.flatMap(_ => finish())
+      case None       => finish()
     }
   }
 
@@ -83,5 +88,9 @@ final class FakeScalaJsApiClient extends ScalaJsApiClient {
 
   def setFailPersistWith(error: Option[Throwable]): Unit = {
     failPersistWith = error
+  }
+
+  def setPersistGate(gate: Option[Future[Unit]]): Unit = {
+    persistGate = gate
   }
 }

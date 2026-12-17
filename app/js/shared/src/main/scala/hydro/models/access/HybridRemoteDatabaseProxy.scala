@@ -29,7 +29,6 @@ import scala.concurrent.Future
 import scala.concurrent.Promise
 import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
 import scala.scalajs.js
-import scala.util.control.NonFatal
 
 /** RemoteDatabaseProxy implementation that queries the remote back-end directly until LocalDatabase is ready */
 final class HybridRemoteDatabaseProxy(futureLocalDatabase: FutureLocalDatabase)(implicit
@@ -105,6 +104,8 @@ final class HybridRemoteDatabaseProxy(futureLocalDatabase: FutureLocalDatabase)(
 
     futureLocalDatabase.option() match {
       case None =>
+        var serverPersisted: Boolean = false
+        var pendingAddedToLocalDb: Option[(LocalDatabase, Future[Unit])] = None
         val serverUpdated = persistQueue.schedule {
           async {
             await(
@@ -113,20 +114,29 @@ final class HybridRemoteDatabaseProxy(futureLocalDatabase: FutureLocalDatabase)(
                 waitUntilQueryReflectsModifications = true,
               )
             )
-            await(notifyPendingModificationsAcknowledged(modifications, notifyListeners = false))
+            serverPersisted = true
+            pendingAddedToLocalDb match {
+              case Some((localDatabase, addFuture)) =>
+                await(addFuture)
+                await(localDatabase.removePendingModifications(modifications).map(_ => (): Unit))
+                await(notifyPendingModificationsAcknowledged(modifications, notifyListeners = false))
+                await(localDatabase.save())
+              case None =>
+                await(notifyPendingModificationsAcknowledged(modifications, notifyListeners = false))
+            }
           }
         }
 
-        // Apply changes to local database once it finishes loading. Only mark them pending if the server
-        // persistence call failed; never mark already-persisted startup edits as pending.
+        // Apply changes to local database as soon as it finishes loading without blocking on an in-flight
+        // server call. If the server has not yet acknowledged the edit, mark it pending locally so it is
+        // persisted across tab closes; `serverUpdated` removes it once acknowledged.
         futureLocalDatabase.scheduleUpdateAtEnd(localDatabase =>
           async {
-            val serverSucceeded = await(
-              serverUpdated.map(_ => true).recover { case NonFatal(_) => false }
-            )
             await(entitySyncLogic.handleEntityModificationUpdate(modifications, localDatabase))
-            if (!serverSucceeded) {
-              await(localDatabase.addPendingModifications(modifications).map(_ => (): Unit))
+            if (!serverPersisted) {
+              val addFuture = localDatabase.addPendingModifications(modifications).map(_ => (): Unit)
+              pendingAddedToLocalDb = Some((localDatabase, addFuture))
+              await(addFuture)
             }
             await(localDatabase.save())
           }

@@ -126,6 +126,28 @@ object JsEntityAccessImplTest extends TestSuite {
         entityAccess.pendingModifications.modifications ==> Seq()
       }
 
+      "in-flight startup edit does not block localDatabase loading and clears once server acknowledges" - async {
+        val persistGate = Promise[Unit]()
+        fakeApiClient.setPersistGate(Some(persistGate.future))
+
+        val persistFuture = entityAccess.persistModifications(Seq(testModification))
+        localDatabasePromise.success(fakeLocalDatabase)
+
+        // LocalDatabase must become ready immediately without waiting for the in-flight server POST
+        await(remoteDatabaseProxy.localDatabaseReadyFuture)
+        persistFuture.isCompleted ==> false
+        fakeLocalDatabase.allModifications ==> Seq(testModification)
+        await(fakeLocalDatabase.pendingModifications()) ==> Seq(testModification)
+        entityAccess.pendingModifications.modifications ==> Seq(testModification)
+
+        // Once the server acknowledges, pending state clears everywhere without a duplicate POST
+        persistGate.success((): Unit)
+        await(persistFuture)
+        await(fakeLocalDatabase.pendingModifications()) ==> Seq()
+        entityAccess.pendingModifications.modifications ==> Seq()
+        fakeApiClient.persistCalls.size ==> 1
+      }
+
       "HTTP 200 OK clears pendingModifications even without push socket echo" - async {
         localDatabasePromise.success(fakeLocalDatabase)
         await(remoteDatabaseProxy.localDatabaseReadyFuture)
