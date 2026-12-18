@@ -4,6 +4,14 @@ import sbt.Project.projectToRef
 // Treat eviction issues as warning
 ThisBuild / evictionErrorLevel := Level.Warn
 
+lazy val npmOverrideSettings: Seq[Setting[_]] = Seq(
+  // Bump hardcoded source-map-loader (0.2.1 -> 0.2.4) to get loader-utils >= 1.4.1 (CVE-2022-37601)
+  Compile / npmDevDependencies += "source-map-loader" -> "0.2.4",
+  Test / npmDevDependencies += "source-map-loader" -> "0.2.4",
+  Compile / npmResolutions += "source-map-loader" -> "0.2.4",
+  Test / npmResolutions += "source-map-loader" -> "0.2.4"
+)
+
 // a special crossProject for configuring a JS/JVM/shared structure
 lazy val shared = (crossProject.crossType(CrossType.Pure) in file("app/shared"))
   .settings(
@@ -48,13 +56,14 @@ lazy val client: Project = (project in file("app/js/client"))
     // scalajs-bundler NPM packages
     Compile / npmDependencies ++= BuildSettings.npmDependencies(baseDirectory.value / "../../.."),
     // Custom webpack config
-    Test / webpackConfigFile := None,
+    Test / webpackConfigFile := Some(baseDirectory.value / "../webpack.test.js"),
     fastOptJS / webpackConfigFile := Some(baseDirectory.value / "../webpack.dev.js"),
     fullOptJS / webpackConfigFile := Some(baseDirectory.value / "../webpack.prod.js"),
     // Enable faster builds when developing
     webpackBundlingMode := BundlingMode.LibraryOnly(),
     Test / webpackBundlingMode := BundlingMode.LibraryAndApplication()
   )
+  .settings(npmOverrideSettings)
   .enablePlugins(ScalaJSBundlerPlugin, ScalaJSWeb)
   .dependsOn(sharedJsCopy, jsShared)
 
@@ -80,6 +89,7 @@ lazy val webworkerClient: Project = (project in file("app/js/webworker"))
     fullOptJS / webpackConfigFile := Some(baseDirectory.value / "../webpack.prod.js"),
     webpackBundlingMode := BundlingMode.LibraryOnly()
   )
+  .settings(npmOverrideSettings)
   .enablePlugins(ScalaJSBundlerPlugin, ScalaJSWeb)
   .dependsOn(sharedJsCopy, jsShared)
 

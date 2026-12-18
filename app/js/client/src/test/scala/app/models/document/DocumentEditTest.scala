@@ -145,6 +145,27 @@ object DocumentEditTest extends TestSuite {
         result.addedTasks.toSet ==> Set(taskC, taskF)
         result.taskUpdates.toSet ==> Set(taskDAfterUpdate mergedWith taskDAfterUpdate2, taskCAfterUpdate)
       }
+      "mergedWith drops updates for tasks added then deleted" - {
+        fakeClock.setNowInstant(FakeClock.defaultInstant.plusSeconds(60))
+        val taskEAfterUpdate =
+          taskE.withAppliedUpdateAndNewUpdateTime(MaskedTaskUpdate.fromFields(taskE, tags = Seq("temp")))
+        val addAndUpdateEdit = DocumentEdit.WithUpdateTimes.create(
+          removedTasksIds = Set(),
+          addedTasks = Seq(taskE),
+          taskUpdates = Seq(taskEAfterUpdate),
+        )
+        val deleteEdit = DocumentEdit.WithUpdateTimes.create(
+          removedTasksIds = Set(taskE.id),
+          addedTasks = Seq(),
+          taskUpdates = Seq(),
+        )
+
+        val merged = addAndUpdateEdit mergedWith deleteEdit
+        merged.addedTasks ==> Seq()
+        merged.removedTasksIds ==> Set()
+        merged.taskUpdates.toSet ==> Set()
+        merged.toEntityModifications ==> Seq()
+      }
       "toEntityModifications" - {
         edit.toEntityModifications.toSet ==> Set(
           EntityModification.Remove[TaskEntity](taskA.id),
