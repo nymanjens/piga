@@ -6,21 +6,16 @@ import java.time.Instant
 import akka.stream.scaladsl.Keep
 import akka.stream.scaladsl.Sink
 import akka.stream.scaladsl.Source
-import app.api.AppEntityPermissions
 import app.api.Picklers._
 import app.api.ScalaJsApi.HydroPushSocketPacket
 import app.api.ScalaJsApi.HydroPushSocketPacket.EntityModificationsWithToken
-import app.api.ScalaJsApiServerFactory
 import app.common.testing._
 import app.models.access.JvmEntityAccess
-import app.models.document.DocumentEntity
-import app.models.document.DocumentPermissionAndPlacement
-import app.models.document.TaskEntity
 import app.models.user.User
 import app.models.user.Users
 import boopickle.Default._
 import com.google.inject._
-import hydro.common.OrderToken
+import hydro.api.EntityPermissions
 import hydro.common.UpdateTokens.toUpdateToken
 import hydro.common.publisher.Publishers
 import hydro.common.publisher.TriggerablePublisher
@@ -58,13 +53,6 @@ class InternalApiPushSocketTest extends HookedSpecification {
   }
 
   private def createInternalApi(cc: ControllerComponents): InternalApi = {
-    val permissions = new AppEntityPermissions()(entityAccess)
-    val apiServerFactory = new ScalaJsApiServerFactory()(
-      entityAccess = entityAccess,
-      clock = clock,
-      i18n = new FakePlayI18n,
-      entityPermissions = permissions,
-    )
     val dummyCaller = new ScalaJsApiCaller {
       override def apply(path: String, argsMap: Map[String, ByteBuffer])(implicit user: User): ByteBuffer =
         ByteBuffer.allocate(0)
@@ -74,8 +62,8 @@ class InternalApiPushSocketTest extends HookedSpecification {
       components = cc,
       clock = clock,
       entityAccess = entityAccess,
-      entityPermissions = permissions,
-      scalaJsApiServerFactory = apiServerFactory,
+      entityPermissions = EntityPermissions.DefaultImpl,
+      scalaJsApiServerFactory = null,
       playConfiguration = playConfiguration,
       env = Environment.simple(),
       scalaJsApiCaller = dummyCaller,
@@ -108,14 +96,6 @@ class InternalApiPushSocketTest extends HookedSpecification {
         val controller = createInternalApi(cc)
 
         val alice = TestUtils.persist(Users.createUser(loginName = "alice", password = "pw", name = "Alice"))
-        val doc = TestUtils.persist(DocumentEntity(name = "Alice Doc"))
-        TestUtils.persist(
-          DocumentPermissionAndPlacement(
-            documentId = doc.id,
-            userId = alice.id,
-            orderToken = OrderToken.middle,
-          )
-        )
 
         val sinceToken = toUpdateToken(baseInstant.plusSeconds(1))
         val publisher = entityAccess.entityModificationPublisher
@@ -140,19 +120,7 @@ class InternalApiPushSocketTest extends HookedSpecification {
 
         // Trigger a live modification while heartbeats are also ticking
         clock.setNowInstant(baseInstant.plusSeconds(5))
-        val liveTask = TestUtils.persist(
-          TaskEntity(
-            documentId = doc.id,
-            contentHtml = "Live task",
-            orderToken = OrderToken.middle,
-            indentation = 0,
-            collapsed = false,
-            checked = false,
-            delayedUntil = None,
-            tags = Seq(),
-            lastContentModifierUserId = alice.id,
-          )
-        )
+        val liveUser = TestUtils.persist(Users.createUser(loginName = "bob", password = "pw", name = "Bob"))
 
         val packets = Await.result(packetsFuture, 5.seconds)
         closePromise.trySuccess(None)
@@ -167,7 +135,7 @@ class InternalApiPushSocketTest extends HookedSpecification {
           case _                                     => false
         } mustEqual true
         packets.exists {
-          case EntityModificationsWithToken(mods, _) => mods.exists(_.entityId == liveTask.id)
+          case EntityModificationsWithToken(mods, _) => mods.exists(_.entityId == liveUser.id)
           case _                                     => false
         } mustEqual true
 
@@ -182,31 +150,12 @@ class InternalApiPushSocketTest extends HookedSpecification {
       val cc = Helpers.stubControllerComponents()
       val controller = createInternalApi(cc)
 
-      val alice = TestUtils.persist(Users.createUser(loginName = "alice", password = "pw", name = "Alice"))
-      val doc = TestUtils.persist(DocumentEntity(name = "Doc"))
-      TestUtils.persist(
-        DocumentPermissionAndPlacement(
-          documentId = doc.id,
-          userId = alice.id,
-          orderToken = OrderToken.middle,
-        )
-      )
+      TestUtils.persist(Users.createUser(loginName = "alice", password = "pw", name = "Alice"))
 
-      // Persist a task 1 second before the updateToken (simulating sub-second MySQL truncation boundary)
+      // Persist an entity 1 second before the updateToken (simulating sub-second MySQL truncation boundary)
       clock.setNowInstant(baseInstant.plusSeconds(10))
-      val boundaryTask = TestUtils.persist(
-        TaskEntity(
-          documentId = doc.id,
-          contentHtml = "Boundary task",
-          orderToken = OrderToken.middle,
-          indentation = 0,
-          collapsed = false,
-          checked = false,
-          delayedUntil = None,
-          tags = Seq(),
-          lastContentModifierUserId = alice.id,
-        )
-      )
+      val boundaryUser =
+        TestUtils.persist(Users.createUser(loginName = "boundary", password = "pw", name = "Boundary"))
 
       val session = AuthenticatedAction.createSession("alice")
       val token = toUpdateToken(baseInstant.plusSeconds(11))
@@ -229,7 +178,7 @@ class InternalApiPushSocketTest extends HookedSpecification {
       val firstPacket = Await.result(firstPacketFuture, 5.seconds)
       firstPacket must beAnInstanceOf[EntityModificationsWithToken]
       val mods = firstPacket.asInstanceOf[EntityModificationsWithToken].modifications
-      mods.exists(_.entityId == boundaryTask.id) mustEqual true
+      mods.exists(_.entityId == boundaryUser.id) mustEqual true
     }
   }
 
