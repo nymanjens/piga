@@ -9,11 +9,15 @@ import app.models.document.Document.IndexedSelection
 import app.models.document.TextWithMarkup
 import app.models.document.TextWithMarkup.Formatting
 import hydro.common.DomNodeUtils
+import japgolly.scalajs.react.ReactDOM
 import japgolly.scalajs.react.ReactDOMServer
+import japgolly.scalajs.react.test.Simulate
 import org.scalajs.dom
 import utest._
 
 import scala.collection.immutable.Seq
+import scala.collection.mutable
+import scala.scalajs.js
 
 object DesktopTaskEditorTest extends TestSuite {
 
@@ -634,6 +638,436 @@ object DesktopTaskEditorTest extends TestSuite {
         findCursor(li, offsetInTask = 0) ==> DomCursor(childNodes(1), 0)
         findCursor(li, offsetInTask = 5) ==> DomCursor(childNodes(1), 5)
       }
+    }
+
+    "DOM desync prevention and self-healing" - {
+      "expectedDomText accounts for empty tasks, plain text, and trailing newlines" - {
+        editor.expectedDomText(newTask("")) ==> ""
+        editor.expectedDomText(newTask("Hello")) ==> "Hello"
+        editor.expectedDomText(newTask("Hello\n")) ==> "Hello\n "
+        editor.expectedDomText(newTask("Hello\nWorld")) ==> "Hello\nWorld"
+      }
+
+      "recovers when React's Text node inside <li> is detached and replaced with same-text node" - {
+        withMountedEditor(newDocument(newTask("Hello", delayedUntil = None, tags = Seq()))) { harness =>
+          val li = harness.taskLi(0)
+          // Simulate browser contentEditable detaching React's Text node and inserting a new Text node
+          // with the exact same text. Selection remains inside <li> (so tupleFromSelection returns Some).
+          val browserTextNode = dom.document.createTextNode("Hello")
+          while (li.firstChild != null) {
+            li.removeChild(li.firstChild)
+          }
+          li.appendChild(browserTextNode)
+          harness.setDomSelection(browserTextNode, 5)
+
+          harness.typeKey("!")
+          harness.documentStore.state.document.tasks(0).contentString ==> "Hello!"
+          harness.taskLi(0).textContent ==> "Hello!"
+
+          // Subsequent typing continues to update the live DOM normally
+          harness.typeKey("?")
+          harness.documentStore.state.document.tasks(0).contentString ==> "Hello!?"
+          harness.taskLi(0).textContent ==> "Hello!?"
+        }
+      }
+
+      "recovers when browser replaces React's Text node with <br> before next edit" - {
+        withMountedEditor(newDocument(newTask("A", delayedUntil = None, tags = Seq()))) { harness =>
+          val li = harness.taskLi(0)
+          while (li.firstChild != null) {
+            li.removeChild(li.firstChild)
+          }
+          li.appendChild(dom.document.createElement("br"))
+          harness.setDomSelection(li, 0)
+
+          harness.typeKey("x")
+          harness.documentStore.state.document.tasks(0).contentString ==> "xA"
+          harness.taskLi(0).textContent ==> "xA"
+          assert(harness.taskLi(0).querySelector("br") == null)
+        }
+      }
+
+      "composition on an empty task where browser removes <br> does not throw or duplicate text" - {
+        withMountedEditor(newDocument(newTask("", delayedUntil = None, tags = Seq()))) { harness =>
+          val li = harness.taskLi(0)
+          harness.setDomSelection(li, 0)
+
+          Simulate.compositionStart(harness.editorDiv)
+          // Simulate browser removing <br> and inserting composition text directly into <li>
+          while (li.firstChild != null) {
+            li.removeChild(li.firstChild)
+          }
+          val composedText = dom.document.createTextNode("ë")
+          li.appendChild(composedText)
+          harness.setDomSelection(composedText, 1)
+
+          Simulate.compositionEnd(harness.editorDiv, eventData = js.Dynamic.literal(data = "ë"))
+
+          harness.documentStore.state.document.tasks(0).contentString ==> "ë"
+          harness.taskLi(0).textContent ==> "ë"
+
+          // Subsequent typing works on the freshly mounted React Text node
+          harness.typeKey("a")
+          harness.documentStore.state.document.tasks(0).contentString ==> "ëa"
+          harness.taskLi(0).textContent ==> "ëa"
+        }
+      }
+
+      "composition replacing selected text does not freeze subsequent typing" - {
+        withMountedEditor(newDocument(newTask("Hello", delayedUntil = None, tags = Seq()))) { harness =>
+          val li = harness.taskLi(0)
+          val initialText = harness.taskTextNode(0)
+          harness.setDomSelection(initialText, 0, initialText, 5)
+
+          Simulate.compositionStart(harness.editorDiv)
+          // Simulate browser replacing React's Text("Hello") with a new browser-owned Text("é")
+          li.removeChild(initialText)
+          val composedText = dom.document.createTextNode("é")
+          li.appendChild(composedText)
+          harness.setDomSelection(composedText, 1)
+
+          Simulate.compositionEnd(harness.editorDiv, eventData = js.Dynamic.literal(data = "é"))
+          harness.documentStore.state.document.tasks(0).contentString ==> "é"
+          harness.taskLi(0).textContent ==> "é"
+
+          // Subsequent typing must appear in the live DOM (previously stayed stuck at "é")
+          harness.typeKey("s")
+          harness.documentStore.state.document.tasks(0).contentString ==> "és"
+          harness.taskLi(0).textContent ==> "és"
+        }
+      }
+
+      "cancelled composition restores clean React DOM" - {
+        withMountedEditor(newDocument(newTask("Hello", delayedUntil = None, tags = Seq()))) { harness =>
+          val li = harness.taskLi(0)
+          val initialText = harness.taskTextNode(0)
+          harness.setDomSelection(initialText, 5)
+
+          Simulate.compositionStart(harness.editorDiv)
+          li.textContent = "Hello'"
+          Simulate.compositionEnd(harness.editorDiv, eventData = js.Dynamic.literal(data = ""))
+
+          harness.documentStore.state.document.tasks(0).contentString ==> "Hello"
+          harness.taskLi(0).textContent ==> "Hello"
+
+          harness.typeKey("!")
+          harness.documentStore.state.document.tasks(0).contentString ==> "Hello!"
+          harness.taskLi(0).textContent ==> "Hello!"
+        }
+      }
+
+      "Shift+Backspace and Shift+Delete are handled via React instead of falling through to contentEditable" - {
+        withMountedEditor(newDocument(newTask("Hello", delayedUntil = None, tags = Seq()))) { harness =>
+          harness.setDomSelection(harness.taskTextNode(0), 5)
+
+          harness.typeKey("Backspace", shiftKey = true)
+          harness.documentStore.state.document.tasks(0).contentString ==> "Hell"
+          harness.taskLi(0).textContent ==> "Hell"
+
+          harness.setDomSelection(harness.taskTextNode(0), 0)
+          harness.typeKey("Delete", shiftKey = true)
+          harness.documentStore.state.document.tasks(0).contentString ==> "ell"
+          harness.taskLi(0).textContent ==> "ell"
+        }
+      }
+
+      "native beforeinput prevents browser DOM mutations and inserts non-composition insertText via React" - {
+        withMountedEditor(newDocument(newTask("Hello", delayedUntil = None, tags = Seq()))) { harness =>
+          harness.setDomSelection(harness.taskTextNode(0), 5)
+
+          val deleteEvent = harness.dispatchBeforeInput(inputType = "deleteContentBackward")
+          deleteEvent.defaultPrevented ==> true
+          harness.taskLi(0).textContent ==> "Hello"
+
+          val insertEvent = harness.dispatchBeforeInput(inputType = "insertText", data = "€")
+          insertEvent.defaultPrevented ==> true
+          harness.documentStore.state.document.tasks(0).contentString ==> "Hello€"
+          harness.taskLi(0).textContent ==> "Hello€"
+
+          val compositionEvent =
+            harness.dispatchBeforeInput(inputType = "insertCompositionText", data = "ë", isComposing = true)
+          compositionEvent.defaultPrevented ==> false
+        }
+      }
+
+      "recovers via <ul> remount when a <li> was removed from <ul> by browser mutation" - {
+        withMountedEditor(
+          newDocument(
+            newTask("First", orderToken = orderTokenA, delayedUntil = None, tags = Seq()),
+            newTask("Second", orderToken = orderTokenB, delayedUntil = None, tags = Seq()),
+          )
+        ) { harness =>
+          val li1 = harness.taskLi(1)
+          // Simulate browser removing <li> 1 directly from <ul>
+          li1.parentNode.removeChild(li1)
+          harness.setDomSelection(harness.taskTextNode(0), 5)
+
+          // Deleting across the task boundary touches removed task 1; must not throw NotFoundError
+          harness.typeKey("Delete")
+          harness.documentStore.state.document.tasks.map(_.contentString) ==> Seq("FirstSecond")
+          harness.taskLi(0).textContent ==> "FirstSecond"
+        }
+      }
+
+      "unexpected onInput mutation heals DOM immediately" - {
+        withMountedEditor(newDocument(newTask("Hello", delayedUntil = None, tags = Seq()))) { harness =>
+          val li = harness.taskLi(0)
+          li.textContent = "CORRUPTED"
+          harness.setDomSelection(harness.taskTextNode(0), 5)
+
+          Simulate.input(harness.editorDiv)
+          harness.taskLi(0).textContent ==> "Hello"
+
+          harness.typeKey("!")
+          harness.documentStore.state.document.tasks(0).contentString ==> "Hello!"
+          harness.taskLi(0).textContent ==> "Hello!"
+        }
+      }
+
+      "recovers detached Text node in a task with tags without losing the tags" - {
+        withMountedEditor(newDocument(newTask("Hello", delayedUntil = None, tags = Seq("mytag")))) {
+          harness =>
+            val li = harness.taskLi(0)
+            val origText = harness.taskTextNode(0)
+            val browserTextNode = dom.document.createTextNode("Hello")
+            li.replaceChild(browserTextNode, origText)
+            harness.setDomSelection(browserTextNode, 5)
+
+            harness.typeKey("!")
+            harness.documentStore.state.document.tasks(0).contentString ==> "Hello!"
+            harness.taskLi(0).textContent ==> "Hello!"
+            assert(harness.taskLi(0).querySelector(".tag") != null)
+        }
+      }
+    }
+  }
+
+  private final class MountedEditorHarness(
+      val container: dom.raw.Element,
+      val documentStore: DocumentStore,
+      setSelectionFn: (dom.raw.Node, Int, dom.raw.Node, Int) => Unit,
+  ) {
+    def editorDiv: dom.raw.Element = container.querySelector(".desktop-task-editor")
+    def taskLi(index: Int): dom.raw.Element = container.querySelector(s"#teli-$index")
+    def taskTextNode(index: Int): dom.raw.Node =
+      DomNodeUtils.children(taskLi(index)).find(_.nodeType == dom.raw.Node.TEXT_NODE).get
+
+    def setDomSelection(node: dom.raw.Node, offset: Int): Unit = {
+      setSelectionFn(node, offset, node, offset)
+    }
+
+    def setDomSelection(
+        anchorNode: dom.raw.Node,
+        anchorOffset: Int,
+        focusNode: dom.raw.Node,
+        focusOffset: Int,
+    ): Unit = {
+      setSelectionFn(anchorNode, anchorOffset, focusNode, focusOffset)
+    }
+
+    private var nextEventTimestamp: Double = 1000.0
+
+    def typeKey(
+        key: String,
+        shiftKey: Boolean = false,
+        ctrlKey: Boolean = false,
+        altKey: Boolean = false,
+    ): Unit = {
+      nextEventTimestamp += 10.0
+      Simulate.keyDown(
+        editorDiv,
+        eventData = js.Dynamic.literal(
+          key = key,
+          keyCode = 0,
+          shiftKey = shiftKey,
+          ctrlKey = ctrlKey,
+          altKey = altKey,
+          metaKey = false,
+          timeStamp = nextEventTimestamp,
+          nativeEvent = js.Dynamic.literal(
+            timeStamp = nextEventTimestamp,
+            `type` = "keydown",
+            isComposing = false,
+          ),
+        ),
+      )
+    }
+
+    def dispatchBeforeInput(
+        inputType: String,
+        data: String = null,
+        isComposing: Boolean = false,
+    ): dom.raw.Event = {
+      val event = js.Dynamic
+        .newInstance(dom.window.asInstanceOf[js.Dynamic].Event)(
+          "beforeinput",
+          js.Dynamic.literal(bubbles = true, cancelable = true),
+        )
+        .asInstanceOf[dom.raw.Event]
+      val dyn = event.asInstanceOf[js.Dynamic]
+      dyn.inputType = inputType
+      dyn.data = data
+      dyn.isComposing = isComposing
+      editorDiv.dispatchEvent(event)
+      event
+    }
+  }
+
+  private def withMountedEditor(document: Document)(body: MountedEditorHarness => Unit): Unit = {
+    val testModule = new Module
+    implicit val entityAccess = testModule.fakeEntityAccess
+    implicit val clock = testModule.fakeClock
+    implicit val router = testModule.fakeRouterContext
+    val editor = testModule.desktopTaskEditor
+    val documentStore = new DocumentStore(document)
+
+    val winDyn = dom.window.asInstanceOf[js.Dynamic]
+    val docDyn = dom.document.asInstanceOf[js.Dynamic]
+    val origGetSelection = winDyn.getSelection
+    val origCreateRange = docDyn.createRange
+    val origLocalStorage = winDyn.localStorage
+
+    var anchorNode: dom.raw.Node = null
+    var anchorOffset: Int = 0
+    var focusNode: dom.raw.Node = null
+    var focusOffset: Int = 0
+
+    def setSelectionState(aNode: dom.raw.Node, aOff: Int, fNode: dom.raw.Node, fOff: Int): Unit = {
+      anchorNode = aNode
+      anchorOffset = aOff
+      focusNode = fNode
+      focusOffset = fOff
+    }
+
+    val fakeSelection = js.Dynamic.literal(
+      removeAllRanges = (() => {
+        anchorNode = null
+        anchorOffset = 0
+        focusNode = null
+        focusOffset = 0
+      }): js.Function0[Unit],
+      addRange = ((range: js.Dynamic) => {
+        anchorNode = range.startContainer.asInstanceOf[dom.raw.Node]
+        anchorOffset = range.startOffset.asInstanceOf[Int]
+        focusNode = range.endContainer.asInstanceOf[dom.raw.Node]
+        focusOffset = range.endOffset.asInstanceOf[Int]
+      }): js.Function1[js.Dynamic, Unit],
+    )
+    js.Object.defineProperties(
+      fakeSelection.asInstanceOf[js.Object],
+      js.Dictionary(
+        "anchorNode" -> js.Dynamic.literal(get = (() => anchorNode): js.Function0[dom.raw.Node]),
+        "anchorOffset" -> js.Dynamic.literal(get = (() => anchorOffset): js.Function0[Int]),
+        "focusNode" -> js.Dynamic.literal(get = (() => focusNode): js.Function0[dom.raw.Node]),
+        "focusOffset" -> js.Dynamic.literal(get = (() => focusOffset): js.Function0[Int]),
+      ),
+    )
+
+    def createFakeRange(): js.Dynamic = {
+      var startContainer: dom.raw.Node = null
+      var startOffset: Int = 0
+      var endContainer: dom.raw.Node = null
+      var endOffset: Int = 0
+
+      def textBeforeEnd(root: dom.raw.Node, target: dom.raw.Node, targetOff: Int): String = {
+        val sb = new StringBuilder
+        var reached = false
+        def walk(node: dom.raw.Node): Unit = {
+          if (!reached) {
+            if (node == target) {
+              if (node.nodeType == dom.raw.Node.TEXT_NODE) {
+                val text = Option(node.nodeValue).getOrElse("")
+                sb.append(text.substring(0, Math.min(targetOff, text.length)))
+              } else {
+                val kids = DomNodeUtils.children(node)
+                for (i <- 0 until Math.min(targetOff, kids.length)) {
+                  sb.append(Option(kids(i).textContent).getOrElse(""))
+                }
+              }
+              reached = true
+            } else if (node.nodeType == dom.raw.Node.TEXT_NODE) {
+              sb.append(Option(node.nodeValue).getOrElse(""))
+            } else {
+              for (child <- DomNodeUtils.children(node)) {
+                walk(child)
+              }
+            }
+          }
+        }
+        walk(root)
+        sb.toString
+      }
+
+      val range = js.Dynamic.literal(
+        selectNodeContents = ((node: dom.raw.Node) => {
+          startContainer = node
+          startOffset = 0
+          endContainer = node
+          endOffset = node.childNodes.length
+        }): js.Function1[dom.raw.Node, Unit],
+        setStart = (
+            (
+                node: dom.raw.Node,
+                offset: Int,
+            ) => {
+              startContainer = node
+              startOffset = offset
+            },
+        ): js.Function2[dom.raw.Node, Int, Unit],
+        setEnd = (
+            (
+                node: dom.raw.Node,
+                offset: Int,
+            ) => {
+              endContainer = node
+              endOffset = offset
+            },
+        ): js.Function2[dom.raw.Node, Int, Unit],
+        toString = (() => {
+          if (startContainer != null && endContainer != null) {
+            textBeforeEnd(startContainer, endContainer, endOffset)
+          } else {
+            ""
+          }
+        }): js.Function0[String],
+      )
+      js.Object.defineProperties(
+        range.asInstanceOf[js.Object],
+        js.Dictionary(
+          "startContainer" -> js.Dynamic.literal(get = (() => startContainer): js.Function0[dom.raw.Node]),
+          "startOffset" -> js.Dynamic.literal(get = (() => startOffset): js.Function0[Int]),
+          "endContainer" -> js.Dynamic.literal(get = (() => endContainer): js.Function0[dom.raw.Node]),
+          "endOffset" -> js.Dynamic.literal(get = (() => endOffset): js.Function0[Int]),
+        ),
+      )
+      range
+    }
+
+    val fakeStorageMap = mutable.Map[String, String]()
+    val fakeLocalStorage = js.Dynamic.literal(
+      getItem = ((k: String) => fakeStorageMap.getOrElse(k, null)): js.Function1[String, String],
+      setItem =
+        ((k: String, v: String) => fakeStorageMap.put(k, v): Unit): js.Function2[String, String, Unit],
+      removeItem = ((k: String) => fakeStorageMap.remove(k): Unit): js.Function1[String, Unit],
+    )
+
+    winDyn.getSelection = (() => fakeSelection): js.Function0[js.Dynamic]
+    docDyn.createRange = (() => createFakeRange()): js.Function0[js.Dynamic]
+    if (js.isUndefined(origLocalStorage) || origLocalStorage == null) {
+      winDyn.localStorage = fakeLocalStorage
+    }
+
+    val container = dom.document.createElement("div")
+    dom.document.body.appendChild(container)
+    try {
+      editor(documentStore).renderIntoDOM(container)
+      body(new MountedEditorHarness(container, documentStore, setSelectionState))
+    } finally {
+      ReactDOM.unmountComponentAtNode(container)
+      dom.document.body.removeChild(container)
+      winDyn.getSelection = origGetSelection
+      docDyn.createRange = origCreateRange
+      winDyn.localStorage = origLocalStorage
     }
   }
 

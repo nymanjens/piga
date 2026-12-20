@@ -25,6 +25,12 @@ final class TextWithMarkup private (private val parts: List[Part]) {
 
   lazy val contentString: String = parts.map(_.text).mkString
 
+  /**
+   * The exact textContent that `toVdomNode` renders into the DOM (including the trailing space appended
+   * after a trailing newline).
+   */
+  lazy val renderedTextString: String = addSpaceAfterTrailingNewline(parts).map(_.text).mkString
+
   def isEmpty: Boolean = contentString.isEmpty
   def nonEmpty: Boolean = contentString.nonEmpty
   def isPlainText: Boolean =
@@ -35,20 +41,20 @@ final class TextWithMarkup private (private val parts: List[Part]) {
     )
   lazy val containsLink: Boolean = urlRegex.findFirstMatchIn(contentString).isDefined
 
+  private def addSpaceAfterTrailingNewline(parts: List[Part]): List[Part] = {
+    if (parts.nonEmpty && parts.last.text.endsWith("\n")) {
+      // Fix for tailing newline issue. The last \n is seemingly ignored unless a non-empty element is trailing
+      parts.updated(parts.length - 1, parts.last + " ")
+    } else {
+      parts
+    }
+  }
+
   lazy val toVdomNode: VdomNode = {
     var keyCounter = 0
     def nextKey: String = {
       keyCounter += 1
       "toVdomNode-cnt-" + keyCounter
-    }
-
-    def addSpaceAfterTrailingNewline(parts: List[Part]): List[Part] = {
-      if (parts.nonEmpty && parts.last.text.endsWith("\n")) {
-        // Fix for tailing newline issue. The last \n is seemingly ignored unless a non-empty element is trailing
-        parts.updated(parts.length - 1, parts.last + " ")
-      } else {
-        parts
-      }
     }
 
     def linkVdomNode(href: String, children: VdomNode, cssClass: String = ""): VdomNode = {

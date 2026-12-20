@@ -38,6 +38,7 @@ import hydro.common.DomNodeUtils._
 import hydro.common.GuavaReplacement.Splitter
 import hydro.common.GuavaReplacement.Iterables.getOnlyElement
 import hydro.common.I18n
+import hydro.common.JsLoggingUtils.logExceptions
 import hydro.common.OrderToken
 import hydro.common.ScalaUtils.ifThenOption
 import hydro.common.time.Clock
@@ -78,6 +79,7 @@ import scala.concurrent.duration._
 import scala.concurrent.Future
 import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
 import scala.scalajs.js
+import scala.scalajs.js.timers.SetTimeoutHandle
 import scala.util.Random
 
 private[document] final class DesktopTaskEditor(implicit
@@ -126,7 +128,15 @@ private[document] final class DesktopTaskEditor(implicit
       with WillUnmount
       with DidUpdate {
 
+    private val editorDivRef = Ref[dom.html.Div]
+    private val taskListUlRef = Ref[dom.html.UList]
+    private var mountedEditorDiv: Option[dom.html.Div] = None
+    private var initialSelectionTimeout: Option[SetTimeoutHandle] = None
     private val resizeListener: js.Function1[dom.raw.Event, Unit] = _ => $.forceUpdate.runNow()
+    private val beforeInputListener: js.Function1[dom.raw.Event, Unit] = event =>
+      logExceptions {
+        handleNativeBeforeInput(event)
+      }
     private var lastSingletonFormating: SingletonFormating = SingletonFormating(
       cursor = DetachedCursor(task = Task.nullInstance, offsetInTask = 0),
       formatting = Formatting.none,
@@ -136,16 +146,27 @@ private[document] final class DesktopTaskEditor(implicit
       new DuplicateKeypressWorkaroundManager()
     private val taskKeyRemapForReactBugWorkaround: mutable.Map[Long, Long] =
       mutable.Map().withDefault(identity)
+    private var ulKeyForReactBugWorkaround: Long = 0
+    private val remappedTaskIdsPendingRender: mutable.Set[Long] = mutable.Set()
+    private var ulRemapPendingRender: Boolean = false
+    private var isComposing: Boolean = false
     private var compositionStartSelection: Option[IndexedSelection] = None
+    private var pendingSelectionAfterEdit: Option[IndexedSelection] = None
+    private var domRecoveryInProgress: Boolean = false
+    private var lastDomRecoveryDocument: Document = null
 
     override def didMount(props: Props, state: State): Callback = {
       dom.window.addEventListener("resize", resizeListener)
 
+      mountedEditorDiv = editorDivRef.get.asCallback.runNow()
+      mountedEditorDiv.foreach(_.addEventListener("beforeinput", beforeInputListener))
+
       val selection = documentSelectionStore.getSelection(state.document.id)
       // Add timeout because scroll to view doesn't seem to work immediately after mount
-      js.timers.setTimeout(20.milliseconds) {
+      initialSelectionTimeout = Some(js.timers.setTimeout(20.milliseconds) {
+        initialSelectionTimeout = None
         setSelection(selection).runNow()
-      }
+      })
 
       // Add global bindings to refocus the editor when focus was lost
       val focusDesktopTaskEditor: js.Function1[KeyboardEvent, Unit] = e => {
@@ -162,6 +183,10 @@ private[document] final class DesktopTaskEditor(implicit
 
     override def willUnmount(props: Props, state: State): Callback = {
       dom.window.removeEventListener("resize", resizeListener)
+      mountedEditorDiv.foreach(_.removeEventListener("beforeinput", beforeInputListener))
+      mountedEditorDiv = None
+      initialSelectionTimeout.foreach(js.timers.clearTimeout)
+      initialSelectionTimeout = None
 
       IndexedSelection.tupleFromSelection(dom.window.getSelection()) match {
         case Some(selection) => documentSelectionStore.setSelection(state.document.id, selection)
@@ -178,19 +203,33 @@ private[document] final class DesktopTaskEditor(implicit
         currentState: State,
     ): Callback = {
       if (prevState.document != currentState.document) {
-        if (currentState.showDatePickerForSelection.isDefined) {
-          Callback.empty // Don't reset selection during a dialog
-        } else {
-          IndexedSelection.tupleFromSelection(dom.window.getSelection()) match {
-            case Some(s) if s.seqIndices.contains(currentState.highlightedTaskIdAndIndex.taskIndex) =>
-              // Current selection matches expectation. Nothing needed
-              Callback.empty
-            case _ =>
-              // Hack: Fix for bug where selection changes if another instance added a task above the selected
-              // one
-              println("  Warning: Reset selection because it did not match state")
-              setSelection(documentSelectionStore.getSelection(currentState.document.id))
-          }
+        val maybeRecoveryCallback =
+          if (isComposing) None
+          else
+            recoverFromDomDesyncIfNeeded(
+              prevDocument = prevState.document,
+              currentDocument = currentState.document,
+              isDialogOpen = currentState.showDatePickerForSelection.isDefined,
+            )
+
+        maybeRecoveryCallback match {
+          case Some(recoveryCallback) =>
+            recoveryCallback
+          case None =>
+            if (currentState.showDatePickerForSelection.isDefined || pendingSelectionAfterEdit.isDefined) {
+              Callback.empty // Don't reset selection during a dialog or while an edit callback will set it
+            } else {
+              IndexedSelection.tupleFromSelection(dom.window.getSelection()) match {
+                case Some(s) if s.seqIndices.contains(currentState.highlightedTaskIdAndIndex.taskIndex) =>
+                  // Current selection matches expectation. Nothing needed
+                  Callback.empty
+                case _ =>
+                  // Hack: Fix for bug where selection changes if another instance added a task above the selected
+                  // one
+                  println("  Warning: Reset selection because it did not match state")
+                  setSelection(documentSelectionStore.getSelection(currentState.document.id))
+              }
+            }
         }
       } else {
         Callback.empty
@@ -213,6 +252,9 @@ private[document] final class DesktopTaskEditor(implicit
       }
 
       implicit val router = props.router
+      val currentUlKey = ulKeyForReactBugWorkaround
+      remappedTaskIdsPendingRender.clear()
+      ulRemapPendingRender = false
       <.div(
         ^.contentEditable := true,
         ^.className := "desktop-task-editor",
@@ -229,11 +271,15 @@ private[document] final class DesktopTaskEditor(implicit
         ^.onSelect ==> (_ => updateCursor()),
         ^.onCompositionStart ==> handleCompositionStart,
         ^.onCompositionEnd ==> handleCompositionEnd,
+        ^.onInput ==> handleInput,
+        ^.onDrop ==> handleDrop,
+        ^.onBlur ==> (_ => handleBlur()),
         ^.onPaste ==> handlePaste,
         ^.onCut ==> handleCut,
         ^.onCopy ==> handleCopy,
         ^.style := js.Dictionary("height" -> s"${editorHeightPx}px"),
         <.ul(
+          ^.key := s"ul-$currentUlKey",
           <<.ifDefined(state.showDatePickerForSelection) { selection =>
             DelayedTaskDatePicker(
               initialDate = state.document.tasks(selection.start.seqIndex).delayedUntil,
@@ -298,8 +344,8 @@ private[document] final class DesktopTaskEditor(implicit
                 }
               }).toVdomArray
           }.toVdomArray,
-        ),
-      )
+        ).withRef(taskListUlRef),
+      ).withRef(editorDivRef)
     }
 
     private def editorHeightPx: Int = {
@@ -327,8 +373,7 @@ private[document] final class DesktopTaskEditor(implicit
           if (duplicateKeypressWorkaroundManager.recordAndIsDuplicate(event.nativeEvent, "cut")) {
             Callback.empty
           } else {
-            val selection = IndexedSelection.tupleFromSelection(dom.window.getSelection()) getOrElse
-              IndexedSelection.nullInstance
+            val selection = currentSelectionOrFallback()
 
             setEventClipboardData(event, selection = selection)
 
@@ -384,12 +429,7 @@ private[document] final class DesktopTaskEditor(implicit
           if (duplicateKeypressWorkaroundManager.recordAndIsDuplicate(event.nativeEvent, "copy")) {
             Callback.empty
           } else {
-            val selection = IndexedSelection.tupleFromSelection(dom.window.getSelection()) match {
-              case Some(s) => s
-              case None =>
-                renameTaskKeyToWorkAroundReactBug(taskId = state.highlightedTaskIdAndIndex.taskId)
-                IndexedSelection.atStartOfTask(state.highlightedTaskIdAndIndex.taskIndex)
-            }
+            val selection = currentSelectionOrFallback()
 
             val IndexedSelection(start, end) = selection
             implicit val document = state.document
@@ -412,6 +452,7 @@ private[document] final class DesktopTaskEditor(implicit
       }
 
     private def handleCompositionStart(event: ReactEventFromInput): Callback = {
+      isComposing = true
       compositionStartSelection = IndexedSelection.tupleFromSelection(dom.window.getSelection())
       Callback.empty
     }
@@ -419,16 +460,30 @@ private[document] final class DesktopTaskEditor(implicit
     private def handleCompositionEnd(event: ReactEventFromInput): Callback =
       $.state flatMap { implicit state =>
         $.props flatMap { implicit props =>
-          val dataRaw = event.nativeEvent.asInstanceOf[js.Dynamic].data
+          isComposing = false
+          implicit val document = state.document
+          val rawSelection = compositionStartSelection match {
+            case Some(s) => s
+            case None    => currentSelectionOrFallback()
+          }
+          compositionStartSelection = None
+
+          val selection = clampSelectionToDocument(rawSelection, document)
+
+          // The browser natively mutated the DOM inside contentEditable during composition (which may
+          // remove <br>, split/detach React's text nodes, or merge <li> elements). Force React to cleanly
+          // remount the affected task <li> (or <ul> if multiple tasks were spanned or the <li> was
+          // detached from <ul>).
+          forceRemountAfterBrowserDomMutation(selection, document)
+
+          val dataRaw = {
+            val synthData = event.asInstanceOf[js.Dynamic].data
+            if (!js.isUndefined(synthData) && synthData != null) synthData
+            else event.nativeEvent.asInstanceOf[js.Dynamic].data
+          }
           val data = if (!js.isUndefined(dataRaw) && dataRaw != null) dataRaw.asInstanceOf[String] else ""
           if (data.nonEmpty) {
-            val selection = compositionStartSelection getOrElse (
-              IndexedSelection.tupleFromSelection(
-                dom.window.getSelection()
-              ) getOrElse IndexedSelection.nullInstance
-            )
-            val IndexedSelection(start, end) = selection
-            implicit val document = state.document
+            val IndexedSelection(start, _) = selection
             val formatting =
               if (lastSingletonFormating.cursor == start.detach) {
                 lastSingletonFormating.formatting
@@ -439,15 +494,128 @@ private[document] final class DesktopTaskEditor(implicit
                   .getOrElse(Formatting.none)
               }
 
+            documentSelectionStore.setSelection(document.id, selection)
+
             replaceSelection(
               replacement = Replacement.fromString(data, formatting),
               selectionBeforeEdit = selection,
             )
           } else {
-            Callback.empty
+            // Even when composition was cancelled, the browser may have mutated the DOM; force a redraw
+            // with the remapped key and restore the selection.
+            $.forceUpdate(setSelection(selection))
           }
         }
       }
+
+    private def handleNativeBeforeInput(event: dom.raw.Event): Unit = {
+      val dynamicEvent = event.asInstanceOf[js.Dynamic]
+      val eventIsComposing =
+        !js.isUndefined(dynamicEvent.isComposing) && dynamicEvent.isComposing.asInstanceOf[Boolean]
+      val inputType =
+        if (!js.isUndefined(dynamicEvent.inputType) && dynamicEvent.inputType != null) {
+          dynamicEvent.inputType.asInstanceOf[String]
+        } else {
+          ""
+        }
+      val isCompositionInput =
+        isComposing || eventIsComposing ||
+          inputType == "insertCompositionText" ||
+          inputType == "deleteCompositionText" ||
+          inputType == "insertFromComposition"
+
+      if (!isCompositionInput) {
+        event.preventDefault()
+
+        if (inputType == "insertText") {
+          val dataRaw = dynamicEvent.data
+          val data =
+            if (!js.isUndefined(dataRaw) && dataRaw != null) dataRaw.asInstanceOf[String] else ""
+          if (data.nonEmpty) {
+            insertTextFromBeforeInput(data).runNow()
+          }
+        }
+      }
+    }
+
+    private def insertTextFromBeforeInput(data: String): Callback =
+      $.state flatMap { implicit state =>
+        $.props flatMap { implicit props =>
+          val selection = currentSelectionOrFallback()
+          val IndexedSelection(start, end) = selection
+          implicit val document = state.document
+          val formatting =
+            if (lastSingletonFormating.cursor == start.detach) {
+              lastSingletonFormating.formatting
+            } else {
+              document.tasks(start.seqIndex).content.formattingAtCursor(start.offsetInTask)
+            }
+
+          documentSelectionStore.setSelection(document.id, selection)
+
+          if (data.length == 1) {
+            maybeHandleWrappingCharacter(data.charAt(0), selection, formatting) getOrElse replaceSelection(
+              replacement = Replacement.fromString(data, formatting),
+              IndexedSelection(start, end),
+            )
+          } else {
+            replaceSelection(
+              replacement = Replacement.fromString(data, formatting),
+              IndexedSelection(start, end),
+            )
+          }
+        }
+      }
+
+    private def handleDrop(event: ReactDragEventFromInput): Callback = {
+      event.preventDefault()
+      Callback.empty
+    }
+
+    private def handleBlur(): Callback = {
+      isComposing = false
+      compositionStartSelection = None
+      Callback.empty
+    }
+
+    private def handleInput(event: ReactEventFromInput): Callback =
+      $.state flatMap { implicit state =>
+        val dynamicEvent = event.nativeEvent.asInstanceOf[js.Dynamic]
+        val eventIsComposing =
+          !js.isUndefined(dynamicEvent.isComposing) && dynamicEvent.isComposing.asInstanceOf[Boolean]
+        if (isComposing || eventIsComposing) {
+          Callback.empty
+        } else {
+          recoverDomFromUnexpectedBrowserInput()(state)
+        }
+      }
+
+    private def currentSelectionOrFallback()(implicit state: State): IndexedSelection = {
+      IndexedSelection.tupleFromSelection(dom.window.getSelection()) match {
+        case Some(s) => s
+        case None =>
+          renameTaskKeyToWorkAroundReactBug(taskId = state.highlightedTaskIdAndIndex.taskId)
+          IndexedSelection.atStartOfTask(state.highlightedTaskIdAndIndex.taskIndex)
+      }
+    }
+
+    private def clampSelectionToDocument(
+        selection: IndexedSelection,
+        document: Document,
+    ): IndexedSelection = {
+      def clampCursor(cursor: IndexedCursor): IndexedCursor = {
+        val clampedIndex = Math.max(0, Math.min(cursor.seqIndex, document.tasks.size - 1))
+        val maxOffset = document.tasks(clampedIndex).contentString.length
+        IndexedCursor(clampedIndex, Math.max(0, Math.min(cursor.offsetInTask, maxOffset)))
+      }
+      if (document.tasks.isEmpty) {
+        IndexedSelection.nullInstance
+      } else {
+        val start = clampCursor(selection.start)
+        val end = clampCursor(selection.end)
+        if (start <= end) IndexedSelection(start, end) else IndexedSelection(end, start)
+      }
+    }
 
     private def updateCursor(): Callback = {
       IndexedSelection.tupleFromSelection(dom.window.getSelection()) match {
@@ -463,12 +631,7 @@ private[document] final class DesktopTaskEditor(implicit
     private def handleKeyDown(event: SyntheticKeyboardEvent[_]): Callback =
       $.state flatMap { implicit state =>
         $.props flatMap { implicit props =>
-          val selection = IndexedSelection.tupleFromSelection(dom.window.getSelection()) match {
-            case Some(s) => s
-            case None =>
-              renameTaskKeyToWorkAroundReactBug(taskId = state.highlightedTaskIdAndIndex.taskId)
-              IndexedSelection.atStartOfTask(state.highlightedTaskIdAndIndex.taskIndex)
-          }
+          val selection = currentSelectionOrFallback()
           val IndexedSelection(start, end) = selection
           implicit val document = state.document
           val formatting =
@@ -485,12 +648,16 @@ private[document] final class DesktopTaskEditor(implicit
           //dom.console.log(event.nativeEvent)
           //dom.console.log(s"keyCombination = $keyCombination")
 
-          val isComposing = {
+          val isComposingFromEvent = {
             val d = event.nativeEvent.asInstanceOf[js.Dynamic]
-            !js.isUndefined(d.isComposing) && d.isComposing.asInstanceOf[Boolean]
+            val nativeComposing = !js.isUndefined(d.isComposing) && d.isComposing.asInstanceOf[Boolean]
+            val synthKeyCode = event.asInstanceOf[js.Dynamic].keyCode
+            val isProcessKeyCode =
+              !js.isUndefined(synthKeyCode) && synthKeyCode != null && synthKeyCode.asInstanceOf[Int] == 229
+            nativeComposing || isProcessKeyCode
           }
 
-          if (isComposing) {
+          if (isComposingFromEvent) {
             Callback.empty
           } else {
             keyCombination match {
@@ -558,7 +725,7 @@ private[document] final class DesktopTaskEditor(implicit
                   }
                 }
 
-              case SpecialKey(Backspace, /*ctrl*/ _, /*shift*/ false, /*alt*/ false, /*meta*/ false) =>
+              case SpecialKey(Backspace, /*ctrl*/ _, /*shift*/ _, /*alt*/ false, /*meta*/ false) =>
                 event.preventDefault()
                 if (start == end) {
                   if (keyCombination.ctrl) {
@@ -567,21 +734,6 @@ private[document] final class DesktopTaskEditor(implicit
                     replaceSelection(
                       replacement = Replacement.empty,
                       IndexedSelection(start minusOffsetInSeq 1, end),
-                    )
-                  }
-                } else {
-                  replaceSelection(replacement = Replacement.empty, IndexedSelection(start, end))
-                }
-
-              case SpecialKey(Delete, /*ctrl*/ _, /*shift*/ false, /*alt*/ false, /*meta*/ false) =>
-                event.preventDefault()
-                if (start == end) {
-                  if (keyCombination.ctrl) {
-                    replaceSelection(replacement = Replacement.empty, IndexedSelection(start, end.plusWord))
-                  } else {
-                    replaceSelection(
-                      replacement = Replacement.empty,
-                      IndexedSelection(start, end plusOffsetInSeq 1),
                     )
                   }
                 } else {
@@ -597,6 +749,21 @@ private[document] final class DesktopTaskEditor(implicit
                   case nextNewlineIndex => end.copy(offsetInTask = nextNewlineIndex)
                 }
                 replaceSelection(replacement = Replacement.empty, IndexedSelection(start, targetEnd))
+
+              case SpecialKey(Delete, /*ctrl*/ _, /*shift*/ _, /*alt*/ false, /*meta*/ false) =>
+                event.preventDefault()
+                if (start == end) {
+                  if (keyCombination.ctrl) {
+                    replaceSelection(replacement = Replacement.empty, IndexedSelection(start, end.plusWord))
+                  } else {
+                    replaceSelection(
+                      replacement = Replacement.empty,
+                      IndexedSelection(start, end plusOffsetInSeq 1),
+                    )
+                  }
+                } else {
+                  replaceSelection(replacement = Replacement.empty, IndexedSelection(start, end))
+                }
 
               // Move cursor up/down
               // Note: This is re-implementation of the default behavior only for Firefox because it behaves weirdly with
@@ -904,6 +1071,12 @@ private[document] final class DesktopTaskEditor(implicit
                 event.preventDefault()
                 findNextOccurrenceOfSelectedString(selection, backwards = true)
 
+              // Prevent unhandled Enter/Backspace/Delete combinations (e.g. Alt+Backspace, Ctrl+Shift+Enter)
+              // from letting the browser natively mutate the contentEditable DOM behind React's back.
+              case SpecialKey(Enter | Backspace | Delete, _, _, _, _) =>
+                event.preventDefault()
+                Callback.empty
+
               case _ =>
                 Callback.empty
             }
@@ -919,11 +1092,19 @@ private[document] final class DesktopTaskEditor(implicit
         case None => Callback.empty
         case Some(edit) if edit.documentId == state.document.id =>
           val documentStore = props.documentStore
+          val oldDocument = state.document
+          ensureDomHealthyBeforeEdit(oldDocument, edit.documentEdit)
           documentStore.applyEditWithoutCallingListeners(edit.documentEdit)
           val newDocument = documentStore.state.document
+          val selectionAfterEdit = edit.selectionAfterEdit.attachToDocument(newDocument)
+          pendingSelectionAfterEdit = Some(selectionAfterEdit)
           $.modState(
             _.copyFromStore(documentStore),
-            Callback.empty.flatMap(_ => setSelection(edit.selectionAfterEdit.attachToDocument(newDocument))),
+            Callback.empty.flatMap { _ =>
+              pendingSelectionAfterEdit = None
+              if (domRecoveryInProgress) Callback.empty
+              else setSelection(selectionAfterEdit)
+            },
           )
         case Some(edit) if edit.documentId != state.document.id =>
           Callback.future {
@@ -1851,13 +2032,16 @@ private[document] final class DesktopTaskEditor(implicit
     )(implicit state: State, props: Props): Callback = {
       val documentStore = props.documentStore
       val oldDocument = state.document
+      ensureDomHealthyBeforeEdit(oldDocument, edit)
       documentStore.applyEditWithoutCallingListeners(edit)
       val newDocument = documentStore.state.document
       val selectionAfterEdit = selectionAfterEditFunc(newDocument)
+      pendingSelectionAfterEdit = Some(selectionAfterEdit)
 
       $.modState(
         _.copyFromStore(documentStore),
         Callback.empty.flatMap { _ =>
+          pendingSelectionAfterEdit = None
           editHistory.addEdit(
             documentId = state.document.id,
             documentEdit = edit,
@@ -1865,48 +2049,269 @@ private[document] final class DesktopTaskEditor(implicit
             selectionAfterEdit = selectionAfterEdit.detach(newDocument),
             replacementString = replacementString,
           )
-          setSelection(selectionAfterEdit)
+          if (domRecoveryInProgress) Callback.empty
+          else setSelection(selectionAfterEdit)
         },
       )
     }
 
     /**
-     * React bug workaround: Sometimes, a <li> element is broken: The cursor still shows on the element but the
-     * selection is on the whole contenteditable div and the <li> contents are no longer updated by React.
+     * React bug workaround: Sometimes, a <li> element is broken (e.g., because the browser mutated
+     * contentEditable DOM nodes behind React's back, detaching React's Text/<br> nodes): React keeps
+     * updating the detached node silently while the visible <li> contents stop updating.
      *
-     * The fix is to force a React redraw by remapping its key to a random number.
+     * Remapping the task's key forces React to unmount the broken <li> (via ul.removeChild(li), without
+     * touching its mutated children) and mount a fresh one.
      */
-    private def renameTaskKeyToWorkAroundReactBug(taskId: Long)(implicit state: State): Unit = {
+    private def renameTaskKeyToWorkAroundReactBug(taskId: Long): Unit = {
       taskKeyRemapForReactBugWorkaround.put(taskId, abs(Random.nextLong))
+      remappedTaskIdsPendingRender += taskId
+    }
+
+    /**
+     * Forces React to replace the entire <ul> (via div.removeChild(ul)) when one or more <li> elements
+     * themselves were removed or detached from <ul> by browser-native contentEditable edits.
+     */
+    private def remapUlKeyToWorkAroundReactBug(): Unit = {
+      ulKeyForReactBugWorkaround += 1
+      ulRemapPendingRender = true
+    }
+
+    private def forceRemountAfterBrowserDomMutation(
+        affectedSelection: IndexedSelection,
+        document: Document,
+    ): Unit = {
+      val maybeUl = taskListUlRef.get.asCallback.runNow()
+      if (affectedSelection.start.seqIndex != affectedSelection.end.seqIndex) {
+        // Multi-task browser mutations can merge or remove <li> elements directly inside <ul>
+        remapUlKeyToWorkAroundReactBug()
+      } else {
+        val taskIndex = affectedSelection.start.seqIndex
+        document.tasksOption(taskIndex) match {
+          case Some(task) =>
+            maybeUl match {
+              case Some(ul) if findTaskElementInUl(ul, taskIndex).isEmpty =>
+                remapUlKeyToWorkAroundReactBug()
+              case _ =>
+                renameTaskKeyToWorkAroundReactBug(task.id)
+            }
+          case None =>
+            remapUlKeyToWorkAroundReactBug()
+        }
+      }
+    }
+
+    private def ensureDomHealthyBeforeEdit(
+        oldDocument: Document,
+        edit: DocumentEdit.Reversible,
+    ): Unit = {
+      if (!ulRemapPendingRender) {
+        taskListUlRef.get.asCallback.runNow().foreach { ul =>
+          val affectedTasksWithHint: Seq[(Long, OrderToken)] =
+            edit.removedTasks.map(t => (t.id, t.orderToken)) ++
+              edit.taskUpdates.map(u => (u.taskId, u.originalOrderToken))
+
+          var needsUlRemount = false
+          for ((taskId, orderTokenHint) <- affectedTasksWithHint if !needsUlRemount) {
+            for {
+              oldIndex <- oldDocument.maybeIndexOf(taskId, orderTokenHint = orderTokenHint)
+              oldTask <- oldDocument.visibleTaskOption(oldIndex)
+            } {
+              findTaskElementInUl(ul, oldIndex) match {
+                case None =>
+                  needsUlRemount = true
+                case Some(taskElement) =>
+                  if (
+                    !remappedTaskIdsPendingRender.contains(taskId) &&
+                    !isTaskElementInSync(taskElement, oldTask, Some(ul))
+                  ) {
+                    dom.console.log(
+                      s"  Warning: Detected DOM desync before edit on task $taskId (index $oldIndex); remapping task key"
+                    )
+                    renameTaskKeyToWorkAroundReactBug(taskId)
+                  }
+              }
+            }
+          }
+          if (needsUlRemount) {
+            dom.console.log("  Warning: Detected missing/detached <li> before edit; remapping <ul> key")
+            remapUlKeyToWorkAroundReactBug()
+          }
+        }
+      }
+    }
+
+    private def recoverFromDomDesyncIfNeeded(
+        prevDocument: Document,
+        currentDocument: Document,
+        isDialogOpen: Boolean,
+    ): Option[Callback] = {
+      if (lastDomRecoveryDocument eq currentDocument) {
+        None
+      } else {
+        taskListUlRef.get.asCallback.runNow().flatMap { ul =>
+          val changedVisibleTasks = findChangedVisibleTasks(prevDocument, currentDocument)
+
+          var needsUlRemount = false
+          val brokenTaskIds = mutable.Buffer[Long]()
+
+          for ((task, taskIndex) <- changedVisibleTasks if !needsUlRemount) {
+            findTaskElementInUl(ul, taskIndex) match {
+              case None =>
+                needsUlRemount = true
+              case Some(taskElement) =>
+                if (!isTaskElementInSync(taskElement, task, Some(ul))) {
+                  brokenTaskIds.append(task.id)
+                }
+            }
+          }
+
+          if (needsUlRemount || brokenTaskIds.nonEmpty) {
+            lastDomRecoveryDocument = currentDocument
+            if (needsUlRemount) {
+              dom.console.log("  Warning: Detected missing/detached <li> after render; forcing <ul> redraw")
+              remapUlKeyToWorkAroundReactBug()
+            } else {
+              dom.console.log(
+                s"  Warning: Detected DOM desync after render for tasks ${brokenTaskIds.mkString(", ")}; forcing redraw"
+              )
+              brokenTaskIds.foreach(renameTaskKeyToWorkAroundReactBug)
+            }
+
+            val selectionToRestore = pendingSelectionAfterEdit orElse
+              IndexedSelection.tupleFromSelection(dom.window.getSelection()) getOrElse
+              documentSelectionStore.getSelection(currentDocument.id)
+
+            domRecoveryInProgress = true
+            Some(
+              $.forceUpdate(
+                Callback {
+                  domRecoveryInProgress = false
+                } >> (if (isDialogOpen) Callback.empty
+                      else setSelection(selectionToRestore))
+              )
+            )
+          } else {
+            None
+          }
+        }
+      }
+    }
+
+    private def recoverDomFromUnexpectedBrowserInput()(implicit state: State): Callback = {
+      taskListUlRef.get.asCallback.runNow() match {
+        case None => Callback.empty
+        case Some(ul) =>
+          val document = state.document
+          val selectionFromDom = IndexedSelection.tupleFromSelection(dom.window.getSelection())
+          val candidateIndices = (
+            selectionFromDom.toSeq.flatMap(_.seqIndices) :+ state.highlightedTaskIdAndIndex.taskIndex
+          ).distinct
+
+          var needsUlRemount = false
+          val brokenTaskIds = mutable.Buffer[Long]()
+
+          for (taskIndex <- candidateIndices if !needsUlRemount) {
+            document.visibleTaskOption(taskIndex).foreach { task =>
+              findTaskElementInUl(ul, taskIndex) match {
+                case None =>
+                  needsUlRemount = true
+                case Some(taskElement) =>
+                  if (!isTaskElementInSync(taskElement, task, Some(ul))) {
+                    brokenTaskIds.append(task.id)
+                  }
+              }
+            }
+          }
+
+          if (needsUlRemount || brokenTaskIds.nonEmpty) {
+            if (needsUlRemount) {
+              dom.console.log("  Warning: Unexpected browser input detached <li>; forcing <ul> redraw")
+              remapUlKeyToWorkAroundReactBug()
+            } else {
+              dom.console.log(
+                s"  Warning: Unexpected browser input mutated tasks ${brokenTaskIds.mkString(", ")}; forcing redraw"
+              )
+              brokenTaskIds.foreach(renameTaskKeyToWorkAroundReactBug)
+            }
+
+            val selectionToRestore = clampSelectionToDocument(
+              selectionFromDom getOrElse
+                IndexedSelection.atStartOfTask(state.highlightedTaskIdAndIndex.taskIndex),
+              document,
+            )
+            $.forceUpdate(setSelection(selectionToRestore))
+          } else {
+            Callback.empty
+          }
+      }
+    }
+
+    private def findChangedVisibleTasks(
+        prevDocument: Document,
+        currentDocument: Document,
+    ): Seq[(Task, Int)] = {
+      val prevTasks = prevDocument.tasks
+      val currTasks = currentDocument.tasks
+      if (prevTasks.size == currTasks.size) {
+        val result = mutable.Buffer[(Task, Int)]()
+        var i = 0
+        while (i < currTasks.size) {
+          val currTask = currTasks(i)
+          if (currTask ne prevTasks(i)) {
+            if (currentDocument.visibleTaskOption(i).isDefined) {
+              result.append((currTask, i))
+            }
+          }
+          i += 1
+        }
+        result.toVector
+      } else {
+        val prevTasksById = prevTasks.map(t => t.id -> t).toMap
+        applyCollapsedProperty(currTasks).collect {
+          case TaskInSeq(task, taskIndex, _, _, _) if prevTasksById.get(task.id).forall(_ ne task) =>
+            (task, taskIndex)
+        }.toVector
+      }
+    }
+
+    private def findTaskElementInUl(ul: dom.raw.Element, seqIndex: Int): Option[dom.raw.Element] = {
+      val id = s"teli-$seqIndex"
+      Option(dom.document.getElementById(id)) match {
+        case Some(el) if el.parentNode == ul => Some(el)
+        case _                               => Option(ul.querySelector(s"#$id")).filter(_.parentNode == ul)
+      }
     }
 
     private def setSelection(selection: IndexedSelection): Callback = $.state.map[Unit] { state =>
       implicit val document = state.document
-      def mapToNonCollapsedCursor(cursor: IndexedCursor): IndexedCursor = {
+      def mapToNonCollapsedCursor(cursor: IndexedCursor): Option[IndexedCursor] = {
         if (maybeGetTaskElement(cursor).isDefined) {
-          cursor
+          Some(cursor)
         } else {
           (0 until cursor.seqIndex).reverse
             .map(IndexedCursor.atEndOfTask)
             .find(maybeGetTaskElement(_).isDefined)
-            .get
         }
       }
 
-      val start = mapToNonCollapsedCursor(selection.start)
-      val end = mapToNonCollapsedCursor(selection.end)
-      val resultRange = dom.document.createRange()
-      findCursorInDom(getTaskElement(start), start.offsetInTask)(resultRange.setStart)
-      findCursorInDom(getTaskElement(end), end.offsetInTask)(resultRange.setEnd)
+      for {
+        start <- mapToNonCollapsedCursor(selection.start)
+        end <- mapToNonCollapsedCursor(selection.end)
+      } {
+        val resultRange = dom.document.createRange()
+        findCursorInDom(getTaskElement(start), start.offsetInTask)(resultRange.setStart)
+        findCursorInDom(getTaskElement(end), end.offsetInTask)(resultRange.setEnd)
 
-      val windowSelection = dom.window.getSelection()
-      windowSelection.removeAllRanges()
-      windowSelection.addRange(resultRange)
+        val windowSelection = dom.window.getSelection()
+        windowSelection.removeAllRanges()
+        windowSelection.addRange(resultRange)
 
-      if (!elementIsFullyInView(getTaskElement(end))) {
-        getTaskElement(end)
-          .asInstanceOf[js.Dynamic]
-          .scrollIntoView(js.Dynamic.literal(behavior = "instant", block = "nearest", inline = "nearest"))
+        if (!elementIsFullyInView(getTaskElement(end))) {
+          getTaskElement(end)
+            .asInstanceOf[js.Dynamic]
+            .scrollIntoView(js.Dynamic.literal(behavior = "instant", block = "nearest", inline = "nearest"))
+        }
       }
     }
 
@@ -1933,6 +2338,31 @@ private[document] final class DesktopTaskEditor(implicit
   }
 
   // **************** Helper classes and methods **************** //
+  @visibleForTesting private[document] def expectedDomText(task: Task): String = {
+    if (task.contentString.isEmpty) ""
+    else task.content.renderedTextString
+  }
+
+  @visibleForTesting private[document] def isTaskElementInSync(
+      taskElement: dom.raw.Element,
+      task: Task,
+      expectedParentUl: Option[dom.raw.Element],
+  ): Boolean = {
+    if (taskElement == null) {
+      false
+    } else if (expectedParentUl.exists(ul => taskElement.parentNode != ul)) {
+      false
+    } else if (taskElement.textContent != expectedDomText(task)) {
+      false
+    } else if (task.contentString.isEmpty) {
+      // Empty tasks always render a <br> (directly or inside .empty-collapsed-task-caret)
+      taskElement.querySelector("br") != null
+    } else {
+      // Non-empty tasks render newlines via white-space: pre-wrap, never <br> elements
+      taskElement.querySelector("br") == null
+    }
+  }
+
   @visibleForTesting private[document] def findCursorInDom(
       taskElement: dom.raw.Element,
       offsetInTask: Int,
