@@ -1,0 +1,321 @@
+package app.controllers
+
+import java.time.Instant
+import java.time.Month
+
+import app.common.testing._
+import app.models.access.JvmEntityAccess
+import app.models.access.ModelFields
+import app.models.document.DocumentEntity
+import app.models.document.TaskEntity
+import com.google.inject._
+import hydro.common.OrderToken
+import hydro.common.testing._
+import hydro.common.time.LocalDateTime
+import hydro.common.time.LocalDateTimes
+import hydro.models.access.DbQueryImplicits._
+import org.junit.runner._
+import org.specs2.runner._
+import play.api.Configuration
+import play.api.Environment
+import play.api.mvc.ControllerComponents
+import play.api.test._
+import play.api.test.Helpers._
+
+import scala.collection.immutable.Seq
+import scala.concurrent.Future
+
+@RunWith(classOf[JUnitRunner])
+class ExternalApiTest extends HookedSpecification {
+
+  @Inject implicit private val entityAccess: JvmEntityAccess = null
+  @Inject implicit private val clock: FakeClock = null
+
+  private val testSecret = "super-secret-key-for-external-api-tests"
+  private val todayInstant = Instant.parse("2026-12-22T10:00:00Z")
+  private val date2026_12_22 = LocalDateTimes.createDateTime(2026, Month.DECEMBER, 22)
+  private val date2027_01_10 = LocalDateTimes.createDateTime(2027, Month.JANUARY, 10)
+  private val date2027_02_15 = LocalDateTimes.createDateTime(2027, Month.FEBRUARY, 15)
+
+  implicit private var playConfiguration: Configuration = _
+
+  override def before() = {
+    Guice.createInjector(new TestModule).injectMembers(this)
+    clock.setNow(date2026_12_22)
+    clock.setNowInstant(todayInstant)
+    playConfiguration = Configuration.from(
+      Map(
+        "play.http.secret.key" -> testSecret
+      )
+    )
+  }
+
+  private def createController(cc: ControllerComponents, env: Environment): ExternalApi = {
+    new ExternalApi()(
+      messagesApi = cc.messagesApi,
+      components = cc,
+      entityAccess = entityAccess,
+      playConfiguration = playConfiguration,
+      env = env,
+      clock = clock,
+    )
+  }
+
+  private def persistTasks(
+      docName: String,
+      specs: Seq[(String, Int, Option[LocalDateTime], Seq[String])],
+  ): DocumentEntity = {
+    val doc = TestUtils.persist(DocumentEntity(name = docName))
+    val tokens = OrderToken.evenlyDistributedValuesBetween(specs.size, None, None)
+    for (((html, indent, delayedUntil, tags), token) <- specs zip tokens) {
+      TestUtils.persist(
+        TaskEntity(
+          documentId = doc.id,
+          contentHtml = html,
+          orderToken = token,
+          indentation = indent,
+          collapsed = false,
+          checked = false,
+          delayedUntil = delayedUntil,
+          tags = tags,
+          lastContentModifierUserId = 1L,
+        )
+      )
+    }
+    doc
+  }
+
+  "GET /externalapi/processdelayedtasks/:secret/" should {
+    "move due tasks and their children to #todo_unsorted and return OK" in new WithApplication {
+      implicit val mat = app.materializer
+      val controller = createController(Helpers.stubControllerComponents(), app.environment)
+      val doc = persistTasks(
+        "TODO",
+        Seq(
+          ("Delayed", 1, None, Seq("#delayed_tasks")),
+          ("Future task", 2, Some(date2027_01_10), Seq()),
+          ("Due task", 2, Some(date2026_12_22), Seq()),
+          ("Due child", 3, None, Seq()),
+          ("Unsorted", 1, None, Seq("#todo_unsorted")),
+          ("Existing unsorted", 2, None, Seq()),
+        ),
+      )
+
+      val res = Helpers.await(
+        call(
+          controller.processDelayedTasks(testSecret),
+          FakeRequest(GET, s"/externalapi/processdelayedtasks/$testSecret/"),
+        )
+      )
+
+      res.header.status mustEqual OK
+      val body = contentAsString(Future.successful(res))
+      body must startWith("OK\n")
+      body must contain("Moved 2 tasks (including children).")
+
+      val tasks = entityAccess
+        .newQuerySync[TaskEntity]()
+        .filter(ModelFields.TaskEntity.documentId === doc.id)
+        .data()
+        .sorted
+      tasks.map(t => (t.contentHtml, t.indentation, t.delayedUntil)) mustEqual Seq(
+        ("Delayed", 1, None),
+        ("Future task", 2, Some(date2027_01_10)),
+        ("Unsorted", 1, None),
+        ("Existing unsorted", 2, None),
+        ("Due task", 2, None),
+        ("Due child", 3, None),
+      )
+    }
+
+    "return 400 text/plain with document details and truncated task list when direct children under #delayed_tasks lack dates" in
+      new WithApplication {
+        implicit val mat = app.materializer
+        val controller = createController(Helpers.stubControllerComponents(), app.environment)
+        val doc = persistTasks(
+          "TODO",
+          Seq(
+            ("Delayed", 2, None, Seq("#delayed_tasks")),
+            ("<b>First</b> &amp; task", 3, None, Seq()),
+            ("Second task", 3, None, Seq()),
+            ("Third task", 3, None, Seq()),
+            ("Fourth task", 3, None, Seq()),
+            ("Fifth task", 3, None, Seq()),
+            ("Sixth task", 3, None, Seq()),
+            ("Seventh task", 3, None, Seq()),
+            ("Still dated", 3, Some(date2026_12_22), Seq()),
+            ("Unsorted", 1, None, Seq("#todo_unsorted")),
+          ),
+        )
+
+        val res = Helpers.await(
+          call(
+            controller.processDelayedTasks(testSecret),
+            FakeRequest(GET, s"/externalapi/processdelayedtasks/$testSecret/"),
+          )
+        )
+
+        res.header.status mustEqual BAD_REQUEST
+        contentType(Future.successful(res)) mustEqual Some("text/plain")
+        val body = contentAsString(Future.successful(res))
+        body must contain(s"Invalid delayed tasks in document 'TODO' (id=${doc.id}):")
+        body must contain("Found 7 direct child task(s) under #delayed_tasks missing a 'Delayed until' date:")
+        body must contain("- 'First & task'")
+        body must contain("- 'Fifth task'")
+        body must not(contain("Sixth task"))
+        body must contain("- ... and 2 more")
+      }
+
+    "return 400 text/plain when a delayed task is outside #delayed_tasks" in new WithApplication {
+      implicit val mat = app.materializer
+      val controller = createController(Helpers.stubControllerComponents(), app.environment)
+      val doc = persistTasks(
+        "TODO",
+        Seq(
+          ("Delayed", 1, None, Seq("#delayed_tasks")),
+          ("Unsorted", 1, None, Seq("#todo_unsorted")),
+          ("Stray delayed", 2, Some(date2027_01_10), Seq()),
+        ),
+      )
+
+      val res = Helpers.await(
+        call(
+          controller.processDelayedTasks(testSecret),
+          FakeRequest(GET, s"/externalapi/processdelayedtasks/$testSecret/"),
+        )
+      )
+
+      res.header.status mustEqual BAD_REQUEST
+      contentType(Future.successful(res)) mustEqual Some("text/plain")
+      val body = contentAsString(Future.successful(res))
+      body must contain(s"Invalid delayed tasks in document 'TODO' (id=${doc.id}):")
+      body must contain("Found 1 task(s) with a 'Delayed until' date outside #delayed_tasks:")
+      body must contain("- 'Stray delayed' (2027-01-10)")
+    }
+
+    "return 400 text/plain when a delayed task is nested too deeply under #delayed_tasks" in
+      new WithApplication {
+        implicit val mat = app.materializer
+        val controller = createController(Helpers.stubControllerComponents(), app.environment)
+        val doc = persistTasks(
+          "TODO",
+          Seq(
+            ("Delayed", 1, None, Seq("#delayed_tasks")),
+            ("Parent delayed", 2, Some(date2027_01_10), Seq()),
+            ("Nested delayed", 3, Some(date2027_02_15), Seq()),
+            ("Unsorted", 1, None, Seq("#todo_unsorted")),
+          ),
+        )
+
+        val res = Helpers.await(
+          call(
+            controller.processDelayedTasks(testSecret),
+            FakeRequest(GET, s"/externalapi/processdelayedtasks/$testSecret/"),
+          )
+        )
+
+        res.header.status mustEqual BAD_REQUEST
+        val body = contentAsString(Future.successful(res))
+        body must contain(s"Invalid delayed tasks in document 'TODO' (id=${doc.id}):")
+        body must contain(
+          "Found 1 task(s) with a 'Delayed until' date nested too deeply under #delayed_tasks (expected indentation 2):"
+        )
+        body must contain("- 'Nested delayed' (2027-02-15)")
+      }
+
+    "return 400 text/plain when required tags are missing" in new WithApplication {
+      implicit val mat = app.materializer
+      val controller = createController(Helpers.stubControllerComponents(), app.environment)
+      val doc = persistTasks(
+        "Notes",
+        Seq(
+          ("Orphan delayed", 1, Some(date2027_01_10), Seq())
+        ),
+      )
+
+      val res = Helpers.await(
+        call(
+          controller.processDelayedTasks(testSecret),
+          FakeRequest(GET, s"/externalapi/processdelayedtasks/$testSecret/"),
+        )
+      )
+
+      res.header.status mustEqual BAD_REQUEST
+      val body = contentAsString(Future.successful(res))
+      body must contain(s"Invalid delayed tasks in document 'Notes' (id=${doc.id}):")
+      body must contain(
+        "Document contains delayed tasks but is missing required tag(s): #todo_unsorted, #delayed_tasks."
+      )
+    }
+
+    "return 400 text/plain naming out-of-order pairs when delayed tasks are unsorted" in new WithApplication {
+      implicit val mat = app.materializer
+      val controller = createController(Helpers.stubControllerComponents(), app.environment)
+      val doc = persistTasks(
+        "TODO",
+        Seq(
+          ("Delayed", 1, None, Seq("#delayed_tasks")),
+          ("Earlier task", 2, Some(date2027_01_10), Seq()),
+          ("Later task", 2, Some(date2027_02_15), Seq()),
+          ("Unsorted", 1, None, Seq("#todo_unsorted")),
+        ),
+      )
+
+      val res = Helpers.await(
+        call(
+          controller.processDelayedTasks(testSecret),
+          FakeRequest(GET, s"/externalapi/processdelayedtasks/$testSecret/"),
+        )
+      )
+
+      res.header.status mustEqual BAD_REQUEST
+      val body = contentAsString(Future.successful(res))
+      body must contain(s"Invalid delayed tasks in document 'TODO' (id=${doc.id}):")
+      body must contain("not in reverse chronological order")
+      body must contain("- 'Earlier task' (2027-01-10) comes before 'Later task' (2027-02-15)")
+    }
+
+    "succeed when #delayed_tasks has children without dates and no tasks in document have delayedUntil" in
+      new WithApplication {
+        implicit val mat = app.materializer
+        val controller = createController(Helpers.stubControllerComponents(), app.environment)
+        persistTasks(
+          "TODO",
+          Seq(
+            ("Delayed", 1, None, Seq("#delayed_tasks")),
+            ("Undated child", 2, None, Seq()),
+            ("Unsorted", 1, None, Seq("#todo_unsorted")),
+          ),
+        )
+
+        val res = Helpers.await(
+          call(
+            controller.processDelayedTasks(testSecret),
+            FakeRequest(GET, s"/externalapi/processdelayedtasks/$testSecret/"),
+          )
+        )
+
+        res.header.status mustEqual OK
+      }
+  }
+
+  "GET /externalapi/gettasksasjson/:docId/:parentTag/:secret/" should {
+    "return 400 text/plain when parent tag is missing via global ExternalApi error handling" in
+      new WithApplication {
+        implicit val mat = app.materializer
+        val controller = createController(Helpers.stubControllerComponents(), app.environment)
+        val doc = persistTasks("TODO", Seq(("Some task", 1, None, Seq())))
+
+        val res = Helpers.await(
+          call(
+            controller.getTasksAsJson(doc.id.toString, "%23missing_tag", testSecret),
+            FakeRequest(GET, s"/externalapi/gettasksasjson/${doc.id}/%23missing_tag/$testSecret/"),
+          )
+        )
+
+        res.header.status mustEqual BAD_REQUEST
+        contentType(Future.successful(res)) mustEqual Some("text/plain")
+        contentAsString(Future.successful(res)) must contain("Could not find #missing_tag")
+      }
+  }
+}

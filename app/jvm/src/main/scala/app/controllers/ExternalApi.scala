@@ -32,6 +32,7 @@ import play.api.mvc._
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import scala.util.control.NonFatal
 
 final class ExternalApi @Inject() (implicit
     override val messagesApi: MessagesApi,
@@ -45,10 +46,8 @@ final class ExternalApi @Inject() (implicit
 
   // ********** External API ********** //
 
-  def shareDocument(documentIdString: String, loginName: String, applicationSecret: String) = Action {
-    implicit request =>
-      validateApplicationSecret(applicationSecret)
-
+  def shareDocument(documentIdString: String, loginName: String, applicationSecret: String) =
+    externalApiAction(applicationSecret) {
       val document =
         entityAccess
           .newQuerySync[DocumentEntity]()
@@ -74,16 +73,14 @@ final class ExternalApi @Inject() (implicit
       )
 
       Ok(s"OK\n")
-  }
+    }
 
   def getTasksAsJson(
       documentIdString: String,
       parentTagEncoded: String,
       applicationSecret: String,
   ) =
-    Action { implicit request =>
-      validateApplicationSecret(applicationSecret)
-
+    externalApiAction(applicationSecret) {
       val documentId = documentIdString.toLong
       val parentTag = URLDecoder.decode(parentTagEncoded, "UTF-8")
 
@@ -119,8 +116,7 @@ final class ExternalApi @Inject() (implicit
       extraIndent: Int,
       applicationSecret: String,
   ) =
-    Action { implicit request =>
-      validateApplicationSecret(applicationSecret)
+    externalApiAction(applicationSecret) {
       implicit val user = Users.getOrCreateRobotUser()
 
       insertTaskInternal(documentIdString, parentTagEncoded, contentEncoded, isMarkdown, extraIndent)
@@ -128,60 +124,58 @@ final class ExternalApi @Inject() (implicit
       Ok(s"OK\n")
     }
 
-  def regenerateOrderTokens(dryOrWetRun: String, applicationSecret: String) = Action { implicit request =>
-    validateApplicationSecret(applicationSecret)
+  def regenerateOrderTokens(dryOrWetRun: String, applicationSecret: String) =
+    externalApiAction(applicationSecret) {
+      val allDocuments = entityAccess.newQuerySync[DocumentEntity]().data()
 
-    val allDocuments = entityAccess.newQuerySync[DocumentEntity]().data()
+      val resultString = new StringBuilder()
+      for (document <- allDocuments) {
+        resultString.append(s"Processing document ${document.id}: ${document.name}\n")
+        val allTasksInDocument = entityAccess
+          .newQuerySync[TaskEntity]()
+          .filter(ModelFields.TaskEntity.documentId === document.id)
+          .data()
+          .sortBy(_.orderToken)
 
-    val resultString = new StringBuilder()
-    for (document <- allDocuments) {
-      resultString.append(s"Processing document ${document.id}: ${document.name}\n")
-      val allTasksInDocument = entityAccess
-        .newQuerySync[TaskEntity]()
-        .filter(ModelFields.TaskEntity.documentId === document.id)
-        .data()
-        .sortBy(_.orderToken)
+        val orderTokens = allTasksInDocument.map(_.orderToken)
 
-      val orderTokens = allTasksInDocument.map(_.orderToken)
+        resultString.append(s"  Found ${orderTokens.size} tasks\n")
+        if (orderTokens.distinct != orderTokens) {
+          resultString.append(
+            s"  !! Found ${orderTokens.size - orderTokens.distinct.size} tasks with duplicate order tokens\n"
+          )
+        }
 
-      resultString.append(s"  Found ${orderTokens.size} tasks\n")
-      if (orderTokens.distinct != orderTokens) {
-        resultString.append(
-          s"  !! Found ${orderTokens.size - orderTokens.distinct.size} tasks with duplicate order tokens\n"
+        val newOrderTokens = OrderToken.evenlyDistributedValuesBetween(
+          allTasksInDocument.size,
+          lowerExclusive = None,
+          higherExclusive = None,
         )
+        val taskUpdates =
+          for {
+            (task, newOrderToken) <- allTasksInDocument zip newOrderTokens
+            if task.orderToken != newOrderToken
+          } yield EntityModification.createUpdate(
+            task.copy(orderToken = newOrderToken),
+            Seq(ModelFields.TaskEntity.orderToken),
+          )
+
+        dryOrWetRun match {
+          case "dry" =>
+            resultString.append(s"  Would apply ${taskUpdates.size} updates in wet run\n")
+          case "wet" =>
+            entityAccess.persistEntityModifications(taskUpdates)(Users.getOrCreateRobotUser())
+            resultString.append(s"  Applied ${taskUpdates.size} updates\n")
+        }
+
+        resultString.append("  Done\n")
+        resultString.append("\n")
       }
 
-      val newOrderTokens = OrderToken.evenlyDistributedValuesBetween(
-        allTasksInDocument.size,
-        lowerExclusive = None,
-        higherExclusive = None,
-      )
-      val taskUpdates =
-        for {
-          (task, newOrderToken) <- allTasksInDocument zip newOrderTokens
-          if task.orderToken != newOrderToken
-        } yield EntityModification.createUpdate(
-          task.copy(orderToken = newOrderToken),
-          Seq(ModelFields.TaskEntity.orderToken),
-        )
-
-      dryOrWetRun match {
-        case "dry" =>
-          resultString.append(s"  Would apply ${taskUpdates.size} updates in wet run\n")
-        case "wet" =>
-          entityAccess.persistEntityModifications(taskUpdates)(Users.getOrCreateRobotUser())
-          resultString.append(s"  Applied ${taskUpdates.size} updates\n")
-      }
-
-      resultString.append("  Done\n")
-      resultString.append("\n")
+      Ok(s"OK\n\n$resultString")
     }
 
-    Ok(s"OK\n\n$resultString")
-  }
-
-  def processDelayedTasks(applicationSecret: String) = Action { implicit request =>
-    validateApplicationSecret(applicationSecret)
+  def processDelayedTasks(applicationSecret: String) = externalApiAction(applicationSecret) {
     implicit val user = Users.getOrCreateRobotUser()
 
     val allDocuments = entityAccess.newQuerySync[DocumentEntity]().data()
@@ -189,57 +183,73 @@ final class ExternalApi @Inject() (implicit
     val resultString = new StringBuilder()
 
     for (document <- allDocuments) {
-      val tasks = entityAccess
-        .newQuerySync[TaskEntity]()
-        .filter(ModelFields.TaskEntity.documentId === document.id)
-        .data()
-        .sorted
-      val delayedTasksHelper = DelayedTasksHelper[TaskEntity, EntityModification](
-        tasks,
-        taskIndentation = _.indentation,
-        taskDelayedUntil = _.delayedUntil,
-        taskTags = _.tags,
-        taskOrderToken = _.orderToken,
-        taskCollapsed = _.collapsed,
-        taskUpdateCreator = new TaskUpdateCreator[TaskEntity, EntityModification] {
-          override def createUpdate(
-              task: TaskEntity,
-              orderToken: OrderToken,
-              indentation: Int,
-              delayedUntil: Option[LocalDateTime],
-              collapsed: Boolean,
-          ): EntityModification = EntityModification.createUpdate(
-            task.copy(
-              orderToken = orderToken,
-              indentation = indentation,
-              delayedUntil = delayedUntil,
-              collapsed = collapsed,
-            ),
-            Seq(
-              ModelFields.TaskEntity.orderToken,
-              ModelFields.TaskEntity.indentation,
-              ModelFields.TaskEntity.delayedUntil,
-              ModelFields.TaskEntity.collapsed,
-            ),
-          )
-        },
-      )
+      try {
+        val tasks = entityAccess
+          .newQuerySync[TaskEntity]()
+          .filter(ModelFields.TaskEntity.documentId === document.id)
+          .data()
+          .sorted
+        val delayedTasksHelper = DelayedTasksHelper[TaskEntity, EntityModification](
+          tasks,
+          taskIndentation = _.indentation,
+          taskDelayedUntil = _.delayedUntil,
+          taskTags = _.tags,
+          taskOrderToken = _.orderToken,
+          taskCollapsed = _.collapsed,
+          taskDescription = formatTaskDescription,
+          taskUpdateCreator = new TaskUpdateCreator[TaskEntity, EntityModification] {
+            override def createUpdate(
+                task: TaskEntity,
+                orderToken: OrderToken,
+                indentation: Int,
+                delayedUntil: Option[LocalDateTime],
+                collapsed: Boolean,
+            ): EntityModification = EntityModification.createUpdate(
+              task.copy(
+                orderToken = orderToken,
+                indentation = indentation,
+                delayedUntil = delayedUntil,
+                collapsed = collapsed,
+              ),
+              Seq(
+                ModelFields.TaskEntity.orderToken,
+                ModelFields.TaskEntity.indentation,
+                ModelFields.TaskEntity.delayedUntil,
+                ModelFields.TaskEntity.collapsed,
+              ),
+            )
+          },
+        )
 
-      if (delayedTasksHelper.containsDelayedTasks()) {
-        delayedTasksHelper.validateTasks()
+        if (delayedTasksHelper.containsDelayedTasks()) {
+          delayedTasksHelper.validateTasks()
 
-        // Find all root tasks under #delayed_tasks that are due
-        val dueRootTasks =
-          delayedTasksHelper.delayedRootTasks.filter(_.delayedUntil.get.toLocalDate <= clock.now.toLocalDate)
+          // Find all root tasks under #delayed_tasks that are due
+          val dueRootTasks =
+            delayedTasksHelper.delayedRootTasks.filter(
+              _.delayedUntil.get.toLocalDate <= clock.now.toLocalDate
+            )
 
-        if (dueRootTasks.nonEmpty) {
-          val taskUpdates = delayedTasksHelper.toTodoUnsorted(rootTasks = dueRootTasks)
-          entityAccess.persistEntityModifications(taskUpdates)
-          movedTasksCount += taskUpdates.size
-          val debugInfo = s"Moved ${taskUpdates.size} tasks in document ${document.name}"
-          println(s"  $debugInfo")
-          resultString.append(s"$debugInfo\n")
+          if (dueRootTasks.nonEmpty) {
+            val taskUpdates = delayedTasksHelper.toTodoUnsorted(rootTasks = dueRootTasks)
+            entityAccess.persistEntityModifications(taskUpdates)
+            movedTasksCount += taskUpdates.size
+            val debugInfo = s"Moved ${taskUpdates.size} tasks in document ${document.name}"
+            println(s"  $debugInfo")
+            resultString.append(s"$debugInfo\n")
+          }
         }
+      } catch {
+        case e: IllegalArgumentException =>
+          throw new IllegalArgumentException(
+            s"Invalid delayed tasks in document '${document.name}' (id=${document.id}): ${e.getMessage}",
+            e,
+          )
+        case NonFatal(e) =>
+          throw new RuntimeException(
+            s"Error processing delayed tasks in document '${document.name}' (id=${document.id}): ${e.getClass.getSimpleName}: ${e.getMessage}",
+            e,
+          )
       }
     }
 
@@ -372,8 +382,45 @@ final class ExternalApi @Inject() (implicit
 
   }
 
-  private def validateApplicationSecret(applicationSecret: String): Unit = {
+  private def externalApiAction(applicationSecret: String)(block: => Result): Action[AnyContent] = Action {
     hydro.controllers.StandardActions.validateApplicationSecret(applicationSecret)
+    try {
+      block
+    } catch {
+      case e: IllegalArgumentException =>
+        println(s"  ${e.getMessage}")
+        BadRequest(s"${e.getMessage}\n")
+      case NonFatal(e) =>
+        val errorMessage =
+          if (e.getClass == classOf[RuntimeException] && e.getCause != null && e.getMessage != null) {
+            e.getMessage
+          } else {
+            s"${e.getClass.getSimpleName}: ${e.getMessage}"
+          }
+        println(s"  $errorMessage")
+        e.printStackTrace()
+        InternalServerError(s"$errorMessage\n")
+    }
+  }
+
+  private def formatTaskDescription(task: TaskEntity): String = {
+    val plainText = task.contentHtml
+      .replaceAll("<br\\s*/?>", " ")
+      .replaceAll("<[^>]*>", "")
+      .replace("&amp;", "&")
+      .replace("&lt;", "<")
+      .replace("&gt;", ">")
+      .replace("&quot;", "\"")
+      .replace("&#39;", "'")
+      .replace("&nbsp;", " ")
+      .replaceAll("\\s+", " ")
+      .trim
+    val truncated =
+      if (plainText.isEmpty) "(empty)"
+      else if (plainText.length > 80) plainText.take(77) + "..."
+      else plainText
+    val dateSuffix = task.delayedUntil.map(d => s" (${d.toLocalDate})").getOrElse("")
+    s"'$truncated'$dateSuffix"
   }
 
   private def toJson(tasks: Seq[TaskEntity]): String = {

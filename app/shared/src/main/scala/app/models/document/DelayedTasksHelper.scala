@@ -6,7 +6,6 @@ import hydro.common.time.LocalDateTime
 import hydro.common.CollectionUtils
 import hydro.common.OrderToken
 
-import java.time.LocalDate
 import scala.collection.immutable.Seq
 
 case class DelayedTasksHelper[TaskT, UpdateT](
@@ -17,6 +16,7 @@ case class DelayedTasksHelper[TaskT, UpdateT](
     taskOrderToken: TaskT => OrderToken,
     taskCollapsed: TaskT => Boolean,
     taskUpdateCreator: TaskUpdateCreator[TaskT, UpdateT],
+    taskDescription: TaskT => String = (t: TaskT) => t.toString,
 ) {
 
   def containsDelayedTasks(): Boolean = {
@@ -34,29 +34,73 @@ case class DelayedTasksHelper[TaskT, UpdateT](
   }
 
   def validateTasks(): Unit = {
-    def isInReverseOrder(datetimes: Seq[LocalDate]): Boolean = {
-      datetimes.sliding(2).forall {
-        case Seq(a, b) => a >= b
-        case _         => true // Handles lists with fewer than 2 elements
+    def check(condition: Boolean, message: => String): Unit = {
+      if (!condition) {
+        throw new IllegalArgumentException(message)
       }
     }
-    if (containsDelayedTasks()) {
-      require(maybeTodoUnsortedParent.isDefined)
-      require(maybeDelayedTasksParent.isDefined)
-      for ((task, taskIndex) <- tasks.zipWithIndex) {
-        if (task.delayedUntil.isDefined) {
-          require(delayedTasksIndices.contains(taskIndex), task)
-          require(task.indentation == delayedTasksParent.indentation + 1, task)
-        }
-      }
-      for (taskIndex <- delayedTasksIndices) {
-        val task = tasks(taskIndex)
-        require(task.indentation == delayedTasksParent.indentation + 1 == task.delayedUntil.isDefined, task)
-      }
+    def formatList(items: Seq[String], maxToShow: Int = 5): String = {
+      val shown = items.take(maxToShow).map(item => s"- $item")
+      val remainder =
+        if (items.size > maxToShow) Seq(s"- ... and ${items.size - maxToShow} more")
+        else Seq()
+      (shown ++ remainder).mkString("\n")
+    }
 
-      require(
-        isInReverseOrder(delayedRootTasks.map(_.delayedUntil.get.toLocalDate)),
-        s"Delayed tasks in the wrong order: $delayedRootTasks",
+    if (containsDelayedTasks()) {
+      val missing = missingTags()
+      check(
+        missing.isEmpty,
+        s"Document contains delayed tasks but is missing required tag(s): ${missing.mkString(", ")}.",
+      )
+
+      val delayedOutsideSection =
+        for {
+          (task, taskIndex) <- tasks.zipWithIndex
+          if task.delayedUntil.isDefined && !delayedTasksIndices.contains(taskIndex)
+        } yield task
+      check(
+        delayedOutsideSection.isEmpty,
+        s"Found ${delayedOutsideSection.size} task(s) with a 'Delayed until' date outside #delayed_tasks:\n" +
+          formatList(delayedOutsideSection.map(taskDescription)),
+      )
+
+      val expectedIndentation = delayedTasksParent.indentation + 1
+      val delayedAtWrongIndentation =
+        for {
+          taskIndex <- delayedTasksIndices
+          task = tasks(taskIndex)
+          if task.delayedUntil.isDefined && task.indentation != expectedIndentation
+        } yield task
+      check(
+        delayedAtWrongIndentation.isEmpty,
+        s"Found ${delayedAtWrongIndentation.size} task(s) with a 'Delayed until' date nested too deeply under #delayed_tasks (expected indentation $expectedIndentation):\n" +
+          formatList(delayedAtWrongIndentation.map(taskDescription)),
+      )
+
+      val directChildrenMissingDate =
+        for {
+          taskIndex <- delayedTasksIndices
+          task = tasks(taskIndex)
+          if task.indentation == expectedIndentation && task.delayedUntil.isEmpty
+        } yield task
+      check(
+        directChildrenMissingDate.isEmpty,
+        s"Found ${directChildrenMissingDate.size} direct child task(s) under #delayed_tasks missing a 'Delayed until' date:\n" +
+          formatList(directChildrenMissingDate.map(taskDescription)),
+      )
+
+      val outOfOrderPairs = delayedRootTasks
+        .sliding(2)
+        .collect {
+          case Seq(prev, next) if prev.delayedUntil.get.toLocalDate < next.delayedUntil.get.toLocalDate =>
+            s"${taskDescription(prev)} comes before ${taskDescription(next)}"
+        }
+        .toVector
+      check(
+        outOfOrderPairs.isEmpty,
+        s"Delayed tasks under #delayed_tasks are not in reverse chronological order (latest date should come first; found ${outOfOrderPairs.size} out-of-order pair(s)):\n" +
+          formatList(outOfOrderPairs),
       )
     }
   }
