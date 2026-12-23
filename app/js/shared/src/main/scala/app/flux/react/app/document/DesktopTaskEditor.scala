@@ -154,6 +154,7 @@ private[document] final class DesktopTaskEditor(implicit
     private var pendingSelectionAfterEdit: Option[IndexedSelection] = None
     private var domRecoveryInProgress: Boolean = false
     private var lastDomRecoveryDocument: Document = null
+    private var isWritingToNavigatorClipboard: Boolean = false
 
     override def didMount(props: Props, state: State): Callback = {
       dom.window.addEventListener("resize", resizeListener)
@@ -353,17 +354,27 @@ private[document] final class DesktopTaskEditor(implicit
       Integer.max(windowHeight.toInt - 230, 400)
     }
 
-    private def handleCopy(event: ReactEventFromInput): Callback = $.state.map[Unit] { implicit state =>
-      event.preventDefault()
+    private def handleCopy(event: ReactEventFromInput): Callback = {
+      if (isWritingToNavigatorClipboard) {
+        // Ignore synthetic copy events dispatched by ClipboardPolyfill via document.execCommand("copy"),
+        // otherwise this handler runs before clipboard-polyfill's document listener and populates
+        // text/html with the current DOM selection (leaking HTML into plain-text-only copies such as
+        // Copy as Markdown).
+        Callback.empty
+      } else {
+        $.state.map[Unit] { implicit state =>
+          event.preventDefault()
 
-      implicit val document = state.document
-      val selection = IndexedSelection.tupleFromSelection(dom.window.getSelection()) getOrElse
-        IndexedSelection.nullInstance
+          implicit val document = state.document
+          val selection = IndexedSelection.tupleFromSelection(dom.window.getSelection()) getOrElse
+            IndexedSelection.nullInstance
 
-      setEventClipboardData(
-        event,
-        selection = if (selection.isSingleton) selection.includeFullTasks() else selection,
-      )
+          setEventClipboardData(
+            event,
+            selection = if (selection.isSingleton) selection.includeFullTasks() else selection,
+          )
+        }
+      }
     }
 
     private def handleCut(event: ReactEventFromInput): Callback =
@@ -411,14 +422,21 @@ private[document] final class DesktopTaskEditor(implicit
     private def setNavigatorClipboardData(htmlText: String, plainText: String): Unit = {
       def hasData(s: String): Boolean = s != null && s.nonEmpty
       if (hasData(htmlText) || hasData(plainText)) {
-        val dt = new ClipboardPolyfill.DT()
-        if (hasData(htmlText)) {
-          dt.setData("text/html", htmlText)
+        isWritingToNavigatorClipboard = true
+        try {
+          if (!hasData(htmlText)) {
+            ClipboardPolyfill.writeText(plainText)
+          } else {
+            val dt = new ClipboardPolyfill.DT()
+            dt.setData("text/html", htmlText)
+            if (hasData(plainText)) {
+              dt.setData("text/plain", plainText)
+            }
+            ClipboardPolyfill.write(dt)
+          }
+        } finally {
+          isWritingToNavigatorClipboard = false
         }
-        if (hasData(plainText)) {
-          dt.setData("text/plain", plainText)
-        }
-        ClipboardPolyfill.write(dt)
       }
     }
 

@@ -840,6 +840,244 @@ object DesktopTaskEditorTest extends TestSuite {
         }
       }
     }
+
+    "clipboard copy behavior" - {
+      def withFakeExecCommandCopy[A](
+          targetNode: => dom.raw.Node
+      )(body: (() => Option[Map[String, String]]) => A): A = {
+        val docDyn = dom.document.asInstanceOf[js.Dynamic]
+        val origExecCommand = docDyn.execCommand
+        var lastClipboardData: Option[Map[String, String]] = None
+
+        docDyn.execCommand = ((command: String) => {
+          if (command == "copy") {
+            val dataMap = mutable.Map[String, String]()
+            val fakeClipboardData = js.Dynamic.literal(
+              setData = ((tpe: String, value: String) => {
+                dataMap.put(tpe, value)
+                ()
+              }): js.Function2[String, String, Unit],
+              getData = ((tpe: String) => dataMap.getOrElse(tpe, "")): js.Function1[String, String],
+            )
+            val copyEvent = js.Dynamic
+              .newInstance(dom.window.asInstanceOf[js.Dynamic].Event)(
+                "copy",
+                js.Dynamic.literal(bubbles = true, cancelable = true),
+              )
+              .asInstanceOf[dom.raw.Event]
+            copyEvent.asInstanceOf[js.Dynamic].clipboardData = fakeClipboardData
+            targetNode.dispatchEvent(copyEvent)
+            assert(copyEvent.defaultPrevented)
+            lastClipboardData = Some(dataMap.toMap)
+            true
+          } else {
+            false
+          }
+        }): js.Function1[String, Boolean]
+
+        try {
+          body(() => lastClipboardData)
+        } finally {
+          docDyn.execCommand = origExecCommand
+        }
+      }
+
+      def withFakeNavigatorClipboard[A](
+          writeTextFn: Option[String => js.Promise[Unit]]
+      )(body: => A): A = {
+        val nav = dom.window.navigator.asInstanceOf[js.Object]
+        val hadOwnClipboard = nav.hasOwnProperty("clipboard")
+        val origDescriptor = js.Object.getOwnPropertyDescriptor(nav, "clipboard")
+        val fakeClipboard: js.Any = writeTextFn match {
+          case Some(fn) =>
+            js.Dynamic.literal(
+              writeText = (fn: js.Function1[String, js.Promise[Unit]])
+            )
+          case None =>
+            js.undefined
+        }
+        js.Object.defineProperty(
+          nav,
+          "clipboard",
+          js.Dynamic
+            .literal(
+              configurable = true,
+              writable = true,
+              value = fakeClipboard,
+            )
+            .asInstanceOf[js.PropertyDescriptor],
+        )
+        try {
+          body
+        } finally {
+          if (hadOwnClipboard && !js.isUndefined(origDescriptor)) {
+            js.Object.defineProperty(nav, "clipboard", origDescriptor)
+          } else {
+            js.Dynamic.global.Reflect.deleteProperty(nav, "clipboard")
+          }
+        }
+      }
+
+      "Alt+Shift+M copies full task and children as plain-text markdown only via execCommand fallback" - {
+        withMountedEditor(
+          newDocument(
+            newTask(
+              content = textWithMarkup("Parent ") + italic("task"),
+              indentation = 0,
+              orderToken = orderTokenA,
+              delayedUntil = None,
+              tags = Seq(),
+            ),
+            newTask(
+              content = textWithMarkup("Child task"),
+              indentation = 1,
+              orderToken = orderTokenB,
+              delayedUntil = None,
+              tags = Seq(),
+            ),
+          )
+        ) { harness =>
+          // Select only a substring ("Parent") of the first task
+          val firstTextNode = harness.taskTextNode(0)
+          harness.setDomSelection(firstTextNode, 0, firstTextNode, 6)
+
+          withFakeNavigatorClipboard(None) {
+            withFakeExecCommandCopy(harness.taskLi(0)) { getLastClipboardData =>
+              harness.typeKey("M", shiftKey = true, altKey = true)
+
+              val clipboardData = getLastClipboardData().get
+              clipboardData.get("text/plain") ==> Some("- Parent *task*\n  - Child task\n")
+              clipboardData.get("text/html") ==> None
+            }
+          }
+        }
+      }
+
+      "Alt+Shift+M uses navigator.clipboard.writeText when available" - {
+        withMountedEditor(
+          newDocument(
+            newTask(
+              content = textWithMarkup("Parent ") + italic("task"),
+              indentation = 0,
+              orderToken = orderTokenA,
+              delayedUntil = None,
+              tags = Seq(),
+            ),
+            newTask(
+              content = textWithMarkup("Child task"),
+              indentation = 1,
+              orderToken = orderTokenB,
+              delayedUntil = None,
+              tags = Seq(),
+            ),
+          )
+        ) { harness =>
+          val firstTextNode = harness.taskTextNode(0)
+          harness.setDomSelection(firstTextNode, 0, firstTextNode, 6)
+
+          var writtenPlainText: Option[String] = None
+          withFakeNavigatorClipboard(
+            Some(text => {
+              writtenPlainText = Some(text)
+              js.Promise.resolve[Unit](())
+            })
+          ) {
+            withFakeExecCommandCopy(harness.taskLi(0)) { getLastClipboardData =>
+              harness.typeKey("M", shiftKey = true, altKey = true)
+
+              writtenPlainText ==> Some("- Parent *task*\n  - Child task\n")
+              getLastClipboardData() ==> None
+            }
+          }
+        }
+      }
+
+      "Ctrl+Shift+C copies full task and children as HTML and plain text" - {
+        withMountedEditor(
+          newDocument(
+            newTask(
+              content = textWithMarkup("Parent ") + italic("task"),
+              indentation = 0,
+              orderToken = orderTokenA,
+              delayedUntil = None,
+              tags = Seq(),
+            ),
+            newTask(
+              content = textWithMarkup("Child task"),
+              indentation = 1,
+              orderToken = orderTokenB,
+              delayedUntil = None,
+              tags = Seq(),
+            ),
+          )
+        ) { harness =>
+          val firstTextNode = harness.taskTextNode(0)
+          harness.setDomSelection(firstTextNode, 0, firstTextNode, 6)
+
+          withFakeExecCommandCopy(harness.taskLi(0)) { getLastClipboardData =>
+            harness.typeKey("C", ctrlKey = true, shiftKey = true)
+
+            val clipboardData = getLastClipboardData().get
+            clipboardData.get("text/plain") ==> Some("Parent task\nChild task")
+            clipboardData.get("text/html") ==> Some(
+              removeFormattingWhitespace("""
+                <ul>
+                  <li piga="true">Parent <i>task</i></li>
+                  <ul>
+                    <li piga="true">Child task</li>
+                  </ul>
+                </ul>
+              """)
+            )
+          }
+        }
+      }
+
+      "regular copy event still sets HTML and plain text after Alt+Shift+M" - {
+        withMountedEditor(
+          newDocument(
+            newTask(
+              content = textWithMarkup("Parent ") + italic("task"),
+              indentation = 0,
+              orderToken = orderTokenA,
+              delayedUntil = None,
+              tags = Seq(),
+            )
+          )
+        ) { harness =>
+          val firstTextNode = harness.taskTextNode(0)
+          harness.setDomSelection(firstTextNode, 0, firstTextNode, 6)
+
+          withFakeNavigatorClipboard(None) {
+            withFakeExecCommandCopy(harness.taskLi(0)) { getLastClipboardData =>
+              harness.typeKey("M", shiftKey = true, altKey = true)
+              getLastClipboardData().get.get("text/html") ==> None
+
+              // Simulate a normal user Ctrl+C copy event afterwards
+              val normalDataMap = mutable.Map[String, String]()
+              val normalClipboardData = js.Dynamic.literal(
+                setData = ((tpe: String, value: String) => {
+                  normalDataMap.put(tpe, value)
+                  ()
+                }): js.Function2[String, String, Unit],
+                getData = ((tpe: String) => normalDataMap.getOrElse(tpe, "")): js.Function1[String, String],
+              )
+              val normalCopyEvent = js.Dynamic
+                .newInstance(dom.window.asInstanceOf[js.Dynamic].Event)(
+                  "copy",
+                  js.Dynamic.literal(bubbles = true, cancelable = true),
+                )
+                .asInstanceOf[dom.raw.Event]
+              normalCopyEvent.asInstanceOf[js.Dynamic].clipboardData = normalClipboardData
+              harness.taskLi(0).dispatchEvent(normalCopyEvent)
+
+              normalDataMap.get("text/plain") ==> Some("Parent")
+              normalDataMap.get("text/html") ==> Some("""<span piga="true">Parent</span>""")
+            }
+          }
+        }
+      }
+    }
   }
 
   private final class MountedEditorHarness(
