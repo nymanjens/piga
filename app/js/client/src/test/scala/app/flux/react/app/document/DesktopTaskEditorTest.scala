@@ -9,11 +9,15 @@ import app.models.document.Document.IndexedSelection
 import app.models.document.TextWithMarkup
 import app.models.document.TextWithMarkup.Formatting
 import hydro.common.DomNodeUtils
+import hydro.common.time.LocalDateTime
 import japgolly.scalajs.react.ReactDOM
 import japgolly.scalajs.react.ReactDOMServer
 import japgolly.scalajs.react.test.Simulate
 import org.scalajs.dom
+import org.scalajs.dom.raw.HTMLInputElement
 import utest._
+
+import java.time.Month.JANUARY
 
 import scala.collection.immutable.Seq
 import scala.collection.mutable
@@ -1075,6 +1079,151 @@ object DesktopTaskEditorTest extends TestSuite {
               normalDataMap.get("text/html") ==> Some("""<span piga="true">Parent</span>""")
             }
           }
+        }
+      }
+    }
+
+    "delay task date picker (Alt+Shift+D)" - {
+      def newDelayableDocument(): Document = newDocument(
+        newTask(
+          "Unsorted",
+          indentation = 0,
+          orderToken = orderTokenA,
+          delayedUntil = None,
+          tags = Seq("#todo_unsorted"),
+        ),
+        newTask(
+          "Buy milk",
+          indentation = 1,
+          orderToken = orderTokenB,
+          delayedUntil = None,
+          tags = Seq(),
+        ),
+        newTask(
+          "Delayed",
+          indentation = 0,
+          orderToken = orderTokenC,
+          delayedUntil = None,
+          tags = Seq("#delayed_tasks"),
+        ),
+      )
+
+      def dispatchBeforeInputOn(
+          target: dom.raw.Element,
+          inputType: String,
+          data: String = null,
+          isComposing: Boolean = false,
+      ): dom.raw.Event = {
+        val event = js.Dynamic
+          .newInstance(dom.window.asInstanceOf[js.Dynamic].Event)(
+            "beforeinput",
+            js.Dynamic.literal(bubbles = true, cancelable = true),
+          )
+          .asInstanceOf[dom.raw.Event]
+        val dyn = event.asInstanceOf[js.Dynamic]
+        dyn.inputType = inputType
+        dyn.data = data
+        dyn.isComposing = isComposing
+        target.dispatchEvent(event)
+        event
+      }
+
+      "renders outside contentEditable editor so typing in the input box does not edit the document" - {
+        withMountedEditor(newDelayableDocument()) { harness =>
+          harness.setDomSelection(harness.taskTextNode(1), 8)
+
+          harness.typeKey("D", shiftKey = true, altKey = true)
+
+          val dateInput =
+            harness.container.querySelector(".bootbox-input-text").asInstanceOf[HTMLInputElement]
+          assert(dateInput != null)
+          assert(!harness.editorDiv.contains(dateInput))
+
+          // Native beforeinput events from typing/deleting in the input must NOT be prevented
+          // or routed to the document editor.
+          val insertEvent = dispatchBeforeInputOn(dateInput, inputType = "insertText", data = "2")
+          insertEvent.defaultPrevented ==> false
+          harness.documentStore.state.document.tasks(1).contentString ==> "Buy milk"
+
+          val deleteEvent = dispatchBeforeInputOn(dateInput, inputType = "deleteContentBackward")
+          deleteEvent.defaultPrevented ==> false
+          harness.documentStore.state.document.tasks(1).contentString ==> "Buy milk"
+
+          // React keyboard, change, input, and composition events on the date picker input
+          // must update the input without modifying the document.
+          Simulate.keyDown(
+            dateInput,
+            eventData =
+              js.Dynamic.literal(key = "2", keyCode = 50, shiftKey = false, ctrlKey = false, altKey = false),
+          )
+          Simulate.change(
+            dateInput,
+            eventData = js.Dynamic.literal(target = js.Dynamic.literal(value = "2000-01-10")),
+          )
+          Simulate.input(dateInput)
+          Simulate.compositionStart(dateInput)
+          Simulate.compositionEnd(dateInput, eventData = js.Dynamic.literal(data = "x"))
+
+          dateInput.value ==> "2000-01-10"
+          harness.documentStore.state.document.tasks(1).contentString ==> "Buy milk"
+
+          // Typing on another element inside the modal (e.g. dialog container) must also not edit the document.
+          val modalDiv = harness.container.querySelector(".bootbox.modal")
+          assert(modalDiv != null)
+          Simulate.keyDown(
+            modalDiv,
+            eventData =
+              js.Dynamic.literal(key = "a", keyCode = 65, shiftKey = false, ctrlKey = false, altKey = false),
+          )
+          harness.documentStore.state.document.tasks(1).contentString ==> "Buy milk"
+        }
+      }
+
+      "confirming with Enter delays the task and closes the input box" - {
+        withMountedEditor(newDelayableDocument()) { harness =>
+          harness.setDomSelection(harness.taskTextNode(1), 0)
+
+          harness.typeKey("D", shiftKey = true, altKey = true)
+
+          val dateInput =
+            harness.container.querySelector(".bootbox-input-text").asInstanceOf[HTMLInputElement]
+          assert(dateInput != null)
+
+          Simulate.change(
+            dateInput,
+            eventData = js.Dynamic.literal(target = js.Dynamic.literal(value = "2000-01-10")),
+          )
+          Simulate.keyDown(
+            dateInput,
+            eventData = js.Dynamic
+              .literal(key = "Enter", keyCode = 13, shiftKey = false, ctrlKey = false, altKey = false),
+          )
+
+          assert(harness.container.querySelector(".bootbox-input-text") == null)
+          val delayedTask = harness.documentStore.state.document.tasks.find(_.contentString == "Buy milk").get
+          delayedTask.delayedUntil ==> Some(LocalDateTime.of(2000, JANUARY, 10, 0, 0))
+        }
+      }
+
+      "cancelling with Escape closes the input box without modifying the document" - {
+        withMountedEditor(newDelayableDocument()) { harness =>
+          harness.setDomSelection(harness.taskTextNode(1), 0)
+
+          harness.typeKey("D", shiftKey = true, altKey = true)
+
+          val dateInput =
+            harness.container.querySelector(".bootbox-input-text").asInstanceOf[HTMLInputElement]
+          assert(dateInput != null)
+
+          Simulate.keyDown(
+            dateInput,
+            eventData = js.Dynamic
+              .literal(key = "Escape", keyCode = 27, shiftKey = false, ctrlKey = false, altKey = false),
+          )
+
+          assert(harness.container.querySelector(".bootbox-input-text") == null)
+          harness.documentStore.state.document.tasks(1).contentString ==> "Buy milk"
+          harness.documentStore.state.document.tasks(1).delayedUntil ==> None
         }
       }
     }

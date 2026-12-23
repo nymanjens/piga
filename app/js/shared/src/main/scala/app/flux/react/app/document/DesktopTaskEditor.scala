@@ -171,8 +171,11 @@ private[document] final class DesktopTaskEditor(implicit
 
       // Add global bindings to refocus the editor when focus was lost
       val focusDesktopTaskEditor: js.Function1[KeyboardEvent, Unit] = e => {
-        e.preventDefault()
-        setSelection(documentSelectionStore.getSelection(state.document.id)).runNow()
+        val currentState = $.state.runNow()
+        if (currentState.showDatePickerForSelection.isEmpty) {
+          e.preventDefault()
+          setSelection(documentSelectionStore.getSelection(currentState.document.id)).runNow()
+        }
       }
       Mousetrap.bindGlobal("ctrl+p", focusDesktopTaskEditor)
       Mousetrap.bind("ctrl", focusDesktopTaskEditor)
@@ -257,96 +260,98 @@ private[document] final class DesktopTaskEditor(implicit
       remappedTaskIdsPendingRender.clear()
       ulRemapPendingRender = false
       <.div(
-        ^.contentEditable := true,
-        ^.className := "desktop-task-editor",
-        ^.spellCheck := false,
-        VdomAttr("suppressContentEditableWarning") := true,
-        ^.onKeyDown ==> handleKeyDown,
-        // Fix for multi-press key combinations:
-        // When a non-ascii character such as ë is typed on a keyboard with
-        // two separate key presses, onKeyDown will have an undefined key but onKeyPress will have the correct value.
-        //
-        // Since onKeyDown calls preventDefault() for all handled events, it's safe to call it again for onKeyPress
-        // as a fall-back.
-        ^.onKeyPress ==> handleKeyDown,
-        ^.onSelect ==> (_ => updateCursor()),
-        ^.onCompositionStart ==> handleCompositionStart,
-        ^.onCompositionEnd ==> handleCompositionEnd,
-        ^.onInput ==> handleInput,
-        ^.onDrop ==> handleDrop,
-        ^.onBlur ==> (_ => handleBlur()),
-        ^.onPaste ==> handlePaste,
-        ^.onCut ==> handleCut,
-        ^.onCopy ==> handleCopy,
-        ^.style := js.Dictionary("height" -> s"${editorHeightPx}px"),
-        <.ul(
-          ^.key := s"ul-$currentUlKey",
-          <<.ifDefined(state.showDatePickerForSelection) { selection =>
-            DelayedTaskDatePicker(
-              initialDate = state.document.tasks(selection.start.seqIndex).delayedUntil,
-              onConfirm = {
-                case Some(date) =>
-                  $.modState(
-                    _.copy(showDatePickerForSelection = None),
-                    moveTasksToDelayedTasksList(selection, date)(state, props),
-                  )
-                case None =>
-                  $.modState(
-                    _.copy(showDatePickerForSelection = None),
-                    moveTasksToTodoUnsortedList(selection)(state, props),
-                  )
-              },
-              onCancel = $.modState(_.copy(showDatePickerForSelection = None), setSelection(selection)),
-            )
-          },
-          applyCollapsedProperty(state.document.tasks).map {
-            case TaskInSeq(task, taskIndex, maybeAmountCollapsed, isRoot, isLeaf) =>
-              val renderedTags = renderTags(task.tagsIncludingDelayedUntil, seqIndex = taskIndex)
-              val collapsedSuffixStyle = maybeAmountCollapsed.map(amountCollapsed =>
-                s"""#teli-$taskIndex:after {content: "  {+ $amountCollapsed}";}"""
-              )
-              val styleStrings = renderedTags.map(_.style) ++ collapsedSuffixStyle
+        <.div(
+          ^.contentEditable := true,
+          ^.className := "desktop-task-editor",
+          ^.spellCheck := false,
+          VdomAttr("suppressContentEditableWarning") := true,
+          ^.onKeyDown ==> handleKeyDown,
+          // Fix for multi-press key combinations:
+          // When a non-ascii character such as ë is typed on a keyboard with
+          // two separate key presses, onKeyDown will have an undefined key but onKeyPress will have the correct value.
+          //
+          // Since onKeyDown calls preventDefault() for all handled events, it's safe to call it again for onKeyPress
+          // as a fall-back.
+          ^.onKeyPress ==> handleKeyDown,
+          ^.onSelect ==> (_ => updateCursor()),
+          ^.onCompositionStart ==> handleCompositionStart,
+          ^.onCompositionEnd ==> handleCompositionEnd,
+          ^.onInput ==> handleInput,
+          ^.onDrop ==> handleDrop,
+          ^.onBlur ==> (_ => handleBlur()),
+          ^.onPaste ==> handlePaste,
+          ^.onCut ==> handleCut,
+          ^.onCopy ==> handleCopy,
+          ^.style := js.Dictionary("height" -> s"${editorHeightPx}px"),
+          <.ul(
+            ^.key := s"ul-$currentUlKey",
+            applyCollapsedProperty(state.document.tasks).map {
+              case TaskInSeq(task, taskIndex, maybeAmountCollapsed, isRoot, isLeaf) =>
+                val renderedTags = renderTags(task.tagsIncludingDelayedUntil, seqIndex = taskIndex)
+                val collapsedSuffixStyle = maybeAmountCollapsed.map(amountCollapsed =>
+                  s"""#teli-$taskIndex:after {content: "  {+ $amountCollapsed}";}"""
+                )
+                val styleStrings = renderedTags.map(_.style) ++ collapsedSuffixStyle
 
-              (<.li(
-                ^.key := s"li-${taskKeyRemapForReactBugWorkaround(task.id)}",
-                ^.id := s"teli-$taskIndex",
-                ^.style := js.Dictionary("marginLeft" -> s"${task.indentation * 50}px"),
-                ^^.classes(
-                  Seq() ++
-                    ifThenOption(isRoot)("root") ++
-                    ifThenOption(isLeaf)("leaf") ++
-                    ifThenOption(
-                      task.contentString.isEmpty && task.tagsIncludingDelayedUntil.isEmpty && !state.document
-                        .hasChildren(taskIndex)
-                    )(
-                      "empty-task"
-                    ) ++
-                    ifThenOption(task.collapsed)("collapsed") ++
-                    ifThenOption(task.checked)("checked") ++
-                    ifThenOption(state.highlightedTaskIdAndIndex.taskIndex == taskIndex)("highlighted") ++
-                    ifThenOption(state.pendingTaskIds contains task.id)("modification-pending") ++
-                    ifThenOption(task.lastContentModifierUserId != user.id)("modified-by-other-user")
-                ),
-                VdomAttr("num") := taskIndex,
-                renderedTags.map(_.span).toVdomArray,
-                if (task.contentString.isEmpty) {
-                  if (maybeAmountCollapsed.isEmpty) <.br
-                  // Wrap <br> in an inline-block span so it does not push the li:after {+ N} suffix onto a
-                  // second line, while still providing a caret target for up/down arrow navigation.
-                  else <.span(^.className := "empty-collapsed-task-caret", <.br)
-                } else {
-                  task.content.toVdomNode
-                },
-              ) +: {
-                if (styleStrings.nonEmpty) {
-                  Seq(<.styleTag(^.key := s"listyle-$taskIndex", styleStrings.mkString("\n")))
-                } else {
-                  Seq()
-                }
-              }).toVdomArray
-          }.toVdomArray,
-        ).withRef(taskListUlRef),
-      ).withRef(editorDivRef)
+                (<.li(
+                  ^.key := s"li-${taskKeyRemapForReactBugWorkaround(task.id)}",
+                  ^.id := s"teli-$taskIndex",
+                  ^.style := js.Dictionary("marginLeft" -> s"${task.indentation * 50}px"),
+                  ^^.classes(
+                    Seq() ++
+                      ifThenOption(isRoot)("root") ++
+                      ifThenOption(isLeaf)("leaf") ++
+                      ifThenOption(
+                        task.contentString.isEmpty && task.tagsIncludingDelayedUntil.isEmpty && !state.document
+                          .hasChildren(taskIndex)
+                      )(
+                        "empty-task"
+                      ) ++
+                      ifThenOption(task.collapsed)("collapsed") ++
+                      ifThenOption(task.checked)("checked") ++
+                      ifThenOption(state.highlightedTaskIdAndIndex.taskIndex == taskIndex)("highlighted") ++
+                      ifThenOption(state.pendingTaskIds contains task.id)("modification-pending") ++
+                      ifThenOption(task.lastContentModifierUserId != user.id)("modified-by-other-user")
+                  ),
+                  VdomAttr("num") := taskIndex,
+                  renderedTags.map(_.span).toVdomArray,
+                  if (task.contentString.isEmpty) {
+                    if (maybeAmountCollapsed.isEmpty) <.br
+                    // Wrap <br> in an inline-block span so it does not push the li:after {+ N} suffix onto a
+                    // second line, while still providing a caret target for up/down arrow navigation.
+                    else <.span(^.className := "empty-collapsed-task-caret", <.br)
+                  } else {
+                    task.content.toVdomNode
+                  },
+                ) +: {
+                  if (styleStrings.nonEmpty) {
+                    Seq(<.styleTag(^.key := s"listyle-$taskIndex", styleStrings.mkString("\n")))
+                  } else {
+                    Seq()
+                  }
+                }).toVdomArray
+            }.toVdomArray,
+          ).withRef(taskListUlRef),
+        ).withRef(editorDivRef),
+        <<.ifDefined(state.showDatePickerForSelection) { selection =>
+          DelayedTaskDatePicker(
+            initialDate = state.document.tasks(selection.start.seqIndex).delayedUntil,
+            onConfirm = {
+              case Some(date) =>
+                $.modState(
+                  _.copy(showDatePickerForSelection = None),
+                  moveTasksToDelayedTasksList(selection, date)(state, props),
+                )
+              case None =>
+                $.modState(
+                  _.copy(showDatePickerForSelection = None),
+                  moveTasksToTodoUnsortedList(selection)(state, props),
+                )
+            },
+            onCancel = $.modState(_.copy(showDatePickerForSelection = None), setSelection(selection)),
+          )
+        },
+      )
     }
 
     private def editorHeightPx: Int = {
@@ -526,31 +531,47 @@ private[document] final class DesktopTaskEditor(implicit
         }
       }
 
-    private def handleNativeBeforeInput(event: dom.raw.Event): Unit = {
-      val dynamicEvent = event.asInstanceOf[js.Dynamic]
-      val eventIsComposing =
-        !js.isUndefined(dynamicEvent.isComposing) && dynamicEvent.isComposing.asInstanceOf[Boolean]
-      val inputType =
-        if (!js.isUndefined(dynamicEvent.inputType) && dynamicEvent.inputType != null) {
-          dynamicEvent.inputType.asInstanceOf[String]
+    private def isFormInputTarget(target: dom.EventTarget): Boolean = {
+      if (target == null) {
+        false
+      } else {
+        val rawTagName = target.asInstanceOf[js.Dynamic].tagName
+        if (!js.isUndefined(rawTagName) && rawTagName != null) {
+          val tagName = rawTagName.asInstanceOf[String].toUpperCase
+          tagName == "INPUT" || tagName == "TEXTAREA" || tagName == "SELECT"
         } else {
-          ""
+          false
         }
-      val isCompositionInput =
-        isComposing || eventIsComposing ||
-          inputType == "insertCompositionText" ||
-          inputType == "deleteCompositionText" ||
-          inputType == "insertFromComposition"
+      }
+    }
 
-      if (!isCompositionInput) {
-        event.preventDefault()
+    private def handleNativeBeforeInput(event: dom.raw.Event): Unit = {
+      if (!isFormInputTarget(event.target)) {
+        val dynamicEvent = event.asInstanceOf[js.Dynamic]
+        val eventIsComposing =
+          !js.isUndefined(dynamicEvent.isComposing) && dynamicEvent.isComposing.asInstanceOf[Boolean]
+        val inputType =
+          if (!js.isUndefined(dynamicEvent.inputType) && dynamicEvent.inputType != null) {
+            dynamicEvent.inputType.asInstanceOf[String]
+          } else {
+            ""
+          }
+        val isCompositionInput =
+          isComposing || eventIsComposing ||
+            inputType == "insertCompositionText" ||
+            inputType == "deleteCompositionText" ||
+            inputType == "insertFromComposition"
 
-        if (inputType == "insertText") {
-          val dataRaw = dynamicEvent.data
-          val data =
-            if (!js.isUndefined(dataRaw) && dataRaw != null) dataRaw.asInstanceOf[String] else ""
-          if (data.nonEmpty) {
-            insertTextFromBeforeInput(data).runNow()
+        if (!isCompositionInput) {
+          event.preventDefault()
+
+          if (inputType == "insertText") {
+            val dataRaw = dynamicEvent.data
+            val data =
+              if (!js.isUndefined(dataRaw) && dataRaw != null) dataRaw.asInstanceOf[String] else ""
+            if (data.nonEmpty) {
+              insertTextFromBeforeInput(data).runNow()
+            }
           }
         }
       }
@@ -597,14 +618,18 @@ private[document] final class DesktopTaskEditor(implicit
     }
 
     private def handleInput(event: ReactEventFromInput): Callback =
-      $.state flatMap { implicit state =>
-        val dynamicEvent = event.nativeEvent.asInstanceOf[js.Dynamic]
-        val eventIsComposing =
-          !js.isUndefined(dynamicEvent.isComposing) && dynamicEvent.isComposing.asInstanceOf[Boolean]
-        if (isComposing || eventIsComposing) {
-          Callback.empty
-        } else {
-          recoverDomFromUnexpectedBrowserInput()(state)
+      if (isFormInputTarget(event.target)) {
+        Callback.empty
+      } else {
+        $.state flatMap { implicit state =>
+          val dynamicEvent = event.nativeEvent.asInstanceOf[js.Dynamic]
+          val eventIsComposing =
+            !js.isUndefined(dynamicEvent.isComposing) && dynamicEvent.isComposing.asInstanceOf[Boolean]
+          if (isComposing || eventIsComposing) {
+            Callback.empty
+          } else {
+            recoverDomFromUnexpectedBrowserInput()(state)
+          }
         }
       }
 
