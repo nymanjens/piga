@@ -320,7 +320,7 @@ class ExternalApiTest extends HookedSpecification {
       }
   }
 
-  "GET /externalapi/gettasksasjson/:docId/:parentTag/:secret/" should {
+  "GET /externalapi/gettasks/:docId/:parentTag/:secret/" should {
     "return tasks under parentTag with normalized indentation and delayedUntil" in new WithApplication {
       implicit val mat = app.materializer
       val controller = createController(Helpers.stubControllerComponents(), app.environment)
@@ -337,8 +337,8 @@ class ExternalApiTest extends HookedSpecification {
 
       val res = Helpers.await(
         call(
-          controller.getTasksAsJson(doc.id.toString, "%23delayed_tasks", testSecret),
-          FakeRequest(GET, s"/externalapi/gettasksasjson/${doc.id}/%23delayed_tasks/$testSecret/"),
+          controller.getTasks(doc.id.toString, "%23delayed_tasks", testSecret),
+          FakeRequest(GET, s"/externalapi/gettasks/${doc.id}/%23delayed_tasks/$testSecret/"),
         )
       )
 
@@ -377,8 +377,8 @@ class ExternalApiTest extends HookedSpecification {
 
         val res = Helpers.await(
           call(
-            controller.getTasksAsJson(doc.id.toString, "%23missing_tag", testSecret),
-            FakeRequest(GET, s"/externalapi/gettasksasjson/${doc.id}/%23missing_tag/$testSecret/"),
+            controller.getTasks(doc.id.toString, "%23missing_tag", testSecret),
+            FakeRequest(GET, s"/externalapi/gettasks/${doc.id}/%23missing_tag/$testSecret/"),
           )
         )
 
@@ -386,6 +386,22 @@ class ExternalApiTest extends HookedSpecification {
         contentType(Future.successful(res)) mustEqual Some("text/plain")
         contentAsString(Future.successful(res)) must contain("Could not find #missing_tag")
       }
+
+    "route both /externalapi/gettasks/ and legacy /externalapi/gettasksasjson/" in new WithApplication {
+      val newRouteRes = route(
+        app,
+        FakeRequest(GET, "/externalapi/gettasks/999999/%23delayed_tasks/testsecret/"),
+      ).get
+      status(newRouteRes) mustEqual BAD_REQUEST
+      contentAsString(newRouteRes) must contain("Could not find entry with id=999999")
+
+      val legacyRouteRes = route(
+        app,
+        FakeRequest(GET, "/externalapi/gettasksasjson/999999/%23delayed_tasks/testsecret/"),
+      ).get
+      status(legacyRouteRes) mustEqual BAD_REQUEST
+      contentAsString(legacyRouteRes) must contain("Could not find entry with id=999999")
+    }
   }
 
   "GET /externalapi/getalltasks/:docId/:secret/" should {

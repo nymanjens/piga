@@ -75,7 +75,7 @@ final class ExternalApi @Inject() (implicit
       Ok(s"OK\n")
     }
 
-  def getTasksAsJson(
+  def getTasks(
       documentIdString: String,
       parentTagEncoded: String,
       applicationSecret: String,

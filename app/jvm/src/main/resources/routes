@@ -33,7 +33,9 @@ GET  /externalapi/clearoldentitymodifications/:dryOrWet/:appSecret/  hydro.contr
 GET  /externalapi/share/:docId/:loginName/:appSecret/  app.controllers.ExternalApi.shareDocument(docId, loginName, appSecret)
 # Inserts a task. `content` must be in the form of "base64:<base64 encoded Markdown content>"
 GET  /externalapi/inserttask/:docId/$parentTag<[^/]+>/:appSecret/*content  app.controllers.ExternalApi.insertTask(docId, parentTag, content, isMarkdown: Boolean ?= false, extraIndent: Int ?= 0, appSecret)
-GET  /externalapi/gettasksasjson/:docId/$parentTag<[^/]+>/:appSecret/ app.controllers.ExternalApi.getTasksAsJson(docId, parentTag, appSecret)
+GET  /externalapi/gettasks/:docId/$parentTag<[^/]+>/:appSecret/  app.controllers.ExternalApi.getTasks(docId, parentTag, appSecret)
+# Backwards-compatible alias for /externalapi/gettasks/
+GET  /externalapi/gettasksasjson/:docId/$parentTag<[^/]+>/:appSecret/  app.controllers.ExternalApi.getTasks(docId, parentTag, appSecret)
 GET  /externalapi/getalltasks/:docId/:appSecret/  app.controllers.ExternalApi.getAllTasks(docId, appSecret)
 GET  /externalapi/regenordertokens/:dryOrWet/:appSecret/  app.controllers.ExternalApi.regenerateOrderTokens(dryOrWet, appSecret)
 GET  /externalapi/processdelayedtasks/:appSecret/  app.controllers.ExternalApi.processDelayedTasks(appSecret)
