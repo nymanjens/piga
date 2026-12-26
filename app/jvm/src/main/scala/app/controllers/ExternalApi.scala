@@ -105,7 +105,29 @@ final class ExternalApi @Inject() (implicit
 
       val tasksToReturn = parentAndBelow.takeWhile(t => t == parent || t.indentation > parent.indentation)
 
-      Ok(toJson(tasksToReturn))
+      Ok(toJson(tasksToReturn, normalizeIndentation = true))
+    }
+
+  def getAllTasks(
+      documentIdString: String,
+      applicationSecret: String,
+  ) =
+    externalApiAction(applicationSecret) {
+      val documentId = documentIdString.toLong
+
+      // Validate that document exists
+      entityAccess
+        .newQuerySync[DocumentEntity]()
+        .findById(documentId)
+
+      val tasks =
+        entityAccess
+          .newQuerySync[TaskEntity]()
+          .filter(ModelFields.TaskEntity.documentId === documentId)
+          .data()
+          .sorted
+
+      Ok(toJson(tasks, normalizeIndentation = false))
     }
 
   def insertTask(
@@ -423,14 +445,17 @@ final class ExternalApi @Inject() (implicit
     s"'$truncated'$dateSuffix"
   }
 
-  private def toJson(tasks: Seq[TaskEntity]): String = {
-    val normalizedTasks = {
-      val root = tasks.head
-      tasks.map(t => t.copy(indentation = t.indentation - root.indentation))
-    }
+  private def toJson(tasks: Seq[TaskEntity], normalizeIndentation: Boolean): String = {
+    val tasksToSerialize =
+      if (normalizeIndentation && tasks.nonEmpty) {
+        val root = tasks.head
+        tasks.map(t => t.copy(indentation = t.indentation - root.indentation))
+      } else {
+        tasks
+      }
 
     implicit val formats = DefaultFormats
-    Serialization.write(normalizedTasks.map(JsonSerializableTask.fromTaskEntity))
+    Serialization.write(tasksToSerialize.map(JsonSerializableTask.fromTaskEntity))
   }
 
 }
@@ -440,6 +465,7 @@ private case class JsonSerializableTask(
     collapsed: Boolean,
     checked: Boolean,
     tags: Seq[String],
+    delayedUntil: Option[String],
 )
 private object JsonSerializableTask {
   def fromTaskEntity(taskEntity: TaskEntity): JsonSerializableTask = {
@@ -449,6 +475,7 @@ private object JsonSerializableTask {
       collapsed = taskEntity.collapsed,
       checked = taskEntity.checked,
       tags = taskEntity.tags,
+      delayedUntil = taskEntity.delayedUntil.map(_.toLocalDate.toString),
     )
   }
 }

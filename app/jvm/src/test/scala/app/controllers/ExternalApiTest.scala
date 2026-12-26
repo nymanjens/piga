@@ -18,6 +18,7 @@ import org.junit.runner._
 import org.specs2.runner._
 import play.api.Configuration
 import play.api.Environment
+import play.api.libs.json.Json
 import play.api.mvc.ControllerComponents
 import play.api.test._
 import play.api.test.Helpers._
@@ -61,28 +62,48 @@ class ExternalApiTest extends HookedSpecification {
     )
   }
 
+  private case class TaskSpec(
+      html: String,
+      indent: Int,
+      delayedUntil: Option[LocalDateTime] = None,
+      tags: Seq[String] = Seq(),
+      collapsed: Boolean = false,
+      checked: Boolean = false,
+  )
+
+  private def persistTaskSpecs(docName: String, specs: Seq[TaskSpec]): DocumentEntity = {
+    val doc = TestUtils.persist(DocumentEntity(name = docName))
+    if (specs.nonEmpty) {
+      val tokens = OrderToken.evenlyDistributedValuesBetween(specs.size, None, None)
+      for ((spec, token) <- specs zip tokens) {
+        TestUtils.persist(
+          TaskEntity(
+            documentId = doc.id,
+            contentHtml = spec.html,
+            orderToken = token,
+            indentation = spec.indent,
+            collapsed = spec.collapsed,
+            checked = spec.checked,
+            delayedUntil = spec.delayedUntil,
+            tags = spec.tags,
+            lastContentModifierUserId = 1L,
+          )
+        )
+      }
+    }
+    doc
+  }
+
   private def persistTasks(
       docName: String,
       specs: Seq[(String, Int, Option[LocalDateTime], Seq[String])],
   ): DocumentEntity = {
-    val doc = TestUtils.persist(DocumentEntity(name = docName))
-    val tokens = OrderToken.evenlyDistributedValuesBetween(specs.size, None, None)
-    for (((html, indent, delayedUntil, tags), token) <- specs zip tokens) {
-      TestUtils.persist(
-        TaskEntity(
-          documentId = doc.id,
-          contentHtml = html,
-          orderToken = token,
-          indentation = indent,
-          collapsed = false,
-          checked = false,
-          delayedUntil = delayedUntil,
-          tags = tags,
-          lastContentModifierUserId = 1L,
-        )
-      )
-    }
-    doc
+    persistTaskSpecs(
+      docName,
+      specs.map { case (html, indent, delayedUntil, tags) =>
+        TaskSpec(html = html, indent = indent, delayedUntil = delayedUntil, tags = tags)
+      },
+    )
   }
 
   "GET /externalapi/processdelayedtasks/:secret/" should {
@@ -300,6 +321,54 @@ class ExternalApiTest extends HookedSpecification {
   }
 
   "GET /externalapi/gettasksasjson/:docId/:parentTag/:secret/" should {
+    "return tasks under parentTag with normalized indentation and delayedUntil" in new WithApplication {
+      implicit val mat = app.materializer
+      val controller = createController(Helpers.stubControllerComponents(), app.environment)
+      val doc = persistTaskSpecs(
+        "TODO",
+        Seq(
+          TaskSpec("Header outside", indent = 1),
+          TaskSpec("Delayed", indent = 1, tags = Seq("#delayed_tasks"), collapsed = true),
+          TaskSpec("Future task", indent = 2, delayedUntil = Some(date2027_01_10)),
+          TaskSpec("Subtask", indent = 3, checked = true),
+          TaskSpec("Unsorted", indent = 1, tags = Seq("#todo_unsorted")),
+        ),
+      )
+
+      val res = Helpers.await(
+        call(
+          controller.getTasksAsJson(doc.id.toString, "%23delayed_tasks", testSecret),
+          FakeRequest(GET, s"/externalapi/gettasksasjson/${doc.id}/%23delayed_tasks/$testSecret/"),
+        )
+      )
+
+      res.header.status mustEqual OK
+      Json.parse(contentAsString(Future.successful(res))) mustEqual Json.arr(
+        Json.obj(
+          "contentHtml" -> "Delayed",
+          "indentation" -> 0,
+          "collapsed" -> true,
+          "checked" -> false,
+          "tags" -> Json.arr("#delayed_tasks"),
+        ),
+        Json.obj(
+          "contentHtml" -> "Future task",
+          "indentation" -> 1,
+          "collapsed" -> false,
+          "checked" -> false,
+          "tags" -> Json.arr(),
+          "delayedUntil" -> "2027-01-10",
+        ),
+        Json.obj(
+          "contentHtml" -> "Subtask",
+          "indentation" -> 2,
+          "collapsed" -> false,
+          "checked" -> true,
+          "tags" -> Json.arr(),
+        ),
+      )
+    }
+
     "return 400 text/plain when parent tag is missing via global ExternalApi error handling" in
       new WithApplication {
         implicit val mat = app.materializer
@@ -317,5 +386,125 @@ class ExternalApiTest extends HookedSpecification {
         contentType(Future.successful(res)) mustEqual Some("text/plain")
         contentAsString(Future.successful(res)) must contain("Could not find #missing_tag")
       }
+  }
+
+  "GET /externalapi/getalltasks/:docId/:secret/" should {
+    "return all tasks in document order preserving indentation, flags, tags, and delayedUntil" in
+      new WithApplication {
+        implicit val mat = app.materializer
+        val controller = createController(Helpers.stubControllerComponents(), app.environment)
+        val doc = persistTaskSpecs(
+          "TODO",
+          Seq(
+            TaskSpec("Delayed", indent = 1, tags = Seq("#delayed_tasks"), collapsed = true),
+            TaskSpec("Future task", indent = 2, delayedUntil = Some(date2027_01_10)),
+            TaskSpec("Unsorted", indent = 1, tags = Seq("#todo_unsorted")),
+            TaskSpec("Done task", indent = 2, checked = true),
+            TaskSpec("Open task", indent = 2, tags = Seq("#robot"), collapsed = true),
+            TaskSpec("Nested detail", indent = 3),
+          ),
+        )
+        // Persist a second document to ensure tasks are scoped to the requested document
+        persistTaskSpecs("Other doc", Seq(TaskSpec("Other doc task", indent = 0)))
+
+        val res = Helpers.await(
+          call(
+            controller.getAllTasks(doc.id.toString, testSecret),
+            FakeRequest(GET, s"/externalapi/getalltasks/${doc.id}/$testSecret/"),
+          )
+        )
+
+        res.header.status mustEqual OK
+        Json.parse(contentAsString(Future.successful(res))) mustEqual Json.arr(
+          Json.obj(
+            "contentHtml" -> "Delayed",
+            "indentation" -> 1,
+            "collapsed" -> true,
+            "checked" -> false,
+            "tags" -> Json.arr("#delayed_tasks"),
+          ),
+          Json.obj(
+            "contentHtml" -> "Future task",
+            "indentation" -> 2,
+            "collapsed" -> false,
+            "checked" -> false,
+            "tags" -> Json.arr(),
+            "delayedUntil" -> "2027-01-10",
+          ),
+          Json.obj(
+            "contentHtml" -> "Unsorted",
+            "indentation" -> 1,
+            "collapsed" -> false,
+            "checked" -> false,
+            "tags" -> Json.arr("#todo_unsorted"),
+          ),
+          Json.obj(
+            "contentHtml" -> "Done task",
+            "indentation" -> 2,
+            "collapsed" -> false,
+            "checked" -> true,
+            "tags" -> Json.arr(),
+          ),
+          Json.obj(
+            "contentHtml" -> "Open task",
+            "indentation" -> 2,
+            "collapsed" -> true,
+            "checked" -> false,
+            "tags" -> Json.arr("#robot"),
+          ),
+          Json.obj(
+            "contentHtml" -> "Nested detail",
+            "indentation" -> 3,
+            "collapsed" -> false,
+            "checked" -> false,
+            "tags" -> Json.arr(),
+          ),
+        )
+      }
+
+    "return an empty JSON array for a document with no tasks" in new WithApplication {
+      implicit val mat = app.materializer
+      val controller = createController(Helpers.stubControllerComponents(), app.environment)
+      val doc = persistTaskSpecs("Empty", Seq())
+
+      val res = Helpers.await(
+        call(
+          controller.getAllTasks(doc.id.toString, testSecret),
+          FakeRequest(GET, s"/externalapi/getalltasks/${doc.id}/$testSecret/"),
+        )
+      )
+
+      res.header.status mustEqual OK
+      contentAsString(Future.successful(res)) mustEqual "[]"
+    }
+
+    "return 400 text/plain when document does not exist" in new WithApplication {
+      implicit val mat = app.materializer
+      val controller = createController(Helpers.stubControllerComponents(), app.environment)
+
+      val res = Helpers.await(
+        call(
+          controller.getAllTasks("999999", testSecret),
+          FakeRequest(GET, s"/externalapi/getalltasks/999999/$testSecret/"),
+        )
+      )
+
+      res.header.status mustEqual BAD_REQUEST
+      contentType(Future.successful(res)) mustEqual Some("text/plain")
+      contentAsString(Future.successful(res)) must contain("Could not find entry with id=999999")
+    }
+
+    "reject requests with an invalid application secret" in new WithApplication {
+      implicit val mat = app.materializer
+      val controller = createController(Helpers.stubControllerComponents(), app.environment)
+      val doc = persistTaskSpecs("TODO", Seq())
+
+      Helpers.await(
+        call(
+          controller.getAllTasks(doc.id.toString, "wrong-secret"),
+          FakeRequest(GET, s"/externalapi/getalltasks/${doc.id}/wrong-secret/"),
+        )
+      ) must throwA[IllegalArgumentException]("Invalid application secret")
+    }
   }
 }
