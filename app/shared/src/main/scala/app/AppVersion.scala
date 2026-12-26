@@ -2,6 +2,6 @@ package app
 
 /** Version string that gets incremented on every deploy. */
 object AppVersion {
-  val versionString: String = "3.124"
+  val versionString: String = "3.125"
   val localDatabaseAndEntityVersion: String = "1.1"
 }
