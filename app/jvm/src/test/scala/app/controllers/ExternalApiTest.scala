@@ -342,9 +342,16 @@ class ExternalApiTest extends HookedSpecification {
         )
       )
 
+      val docTasks = entityAccess
+        .newQuerySync[TaskEntity]()
+        .filter(ModelFields.TaskEntity.documentId === doc.id)
+        .data()
+        .sorted
+
       res.header.status mustEqual OK
       Json.parse(contentAsString(Future.successful(res))) mustEqual Json.arr(
         Json.obj(
+          "id" -> docTasks(1).id,
           "contentHtml" -> "Delayed",
           "indentation" -> 0,
           "collapsed" -> true,
@@ -352,6 +359,7 @@ class ExternalApiTest extends HookedSpecification {
           "tags" -> Json.arr("#delayed_tasks"),
         ),
         Json.obj(
+          "id" -> docTasks(2).id,
           "contentHtml" -> "Future task",
           "indentation" -> 1,
           "collapsed" -> false,
@@ -360,6 +368,7 @@ class ExternalApiTest extends HookedSpecification {
           "delayedUntil" -> "2027-01-10",
         ),
         Json.obj(
+          "id" -> docTasks(3).id,
           "contentHtml" -> "Subtask",
           "indentation" -> 2,
           "collapsed" -> false,
@@ -430,9 +439,16 @@ class ExternalApiTest extends HookedSpecification {
           )
         )
 
+        val docTasks = entityAccess
+          .newQuerySync[TaskEntity]()
+          .filter(ModelFields.TaskEntity.documentId === doc.id)
+          .data()
+          .sorted
+
         res.header.status mustEqual OK
         Json.parse(contentAsString(Future.successful(res))) mustEqual Json.arr(
           Json.obj(
+            "id" -> docTasks(0).id,
             "contentHtml" -> "Delayed",
             "indentation" -> 1,
             "collapsed" -> true,
@@ -440,6 +456,7 @@ class ExternalApiTest extends HookedSpecification {
             "tags" -> Json.arr("#delayed_tasks"),
           ),
           Json.obj(
+            "id" -> docTasks(1).id,
             "contentHtml" -> "Future task",
             "indentation" -> 2,
             "collapsed" -> false,
@@ -448,6 +465,7 @@ class ExternalApiTest extends HookedSpecification {
             "delayedUntil" -> "2027-01-10",
           ),
           Json.obj(
+            "id" -> docTasks(2).id,
             "contentHtml" -> "Unsorted",
             "indentation" -> 1,
             "collapsed" -> false,
@@ -455,6 +473,7 @@ class ExternalApiTest extends HookedSpecification {
             "tags" -> Json.arr("#todo_unsorted"),
           ),
           Json.obj(
+            "id" -> docTasks(3).id,
             "contentHtml" -> "Done task",
             "indentation" -> 2,
             "collapsed" -> false,
@@ -462,6 +481,7 @@ class ExternalApiTest extends HookedSpecification {
             "tags" -> Json.arr(),
           ),
           Json.obj(
+            "id" -> docTasks(4).id,
             "contentHtml" -> "Open task",
             "indentation" -> 2,
             "collapsed" -> true,
@@ -469,6 +489,7 @@ class ExternalApiTest extends HookedSpecification {
             "tags" -> Json.arr("#robot"),
           ),
           Json.obj(
+            "id" -> docTasks(5).id,
             "contentHtml" -> "Nested detail",
             "indentation" -> 3,
             "collapsed" -> false,
@@ -519,6 +540,179 @@ class ExternalApiTest extends HookedSpecification {
         call(
           controller.getAllTasks(doc.id.toString, "wrong-secret"),
           FakeRequest(GET, s"/externalapi/getalltasks/${doc.id}/wrong-secret/"),
+        )
+      ) must throwA[IllegalArgumentException]("Invalid application secret")
+    }
+  }
+
+  "POST /externalapi/deletetask/:docId/:secret/" should {
+    "delete the target task and all its descendants when includeChildren=true" in new WithApplication {
+      implicit val mat = app.materializer
+      val controller = createController(Helpers.stubControllerComponents(), app.environment)
+      val doc = persistTaskSpecs(
+        "TODO",
+        Seq(
+          TaskSpec("Unsorted", indent = 1, tags = Seq("#todo_unsorted")),
+          TaskSpec("Keep before", indent = 2),
+          TaskSpec("Robot", indent = 2, collapsed = true),
+          TaskSpec("Child 1", indent = 3),
+          TaskSpec("Grandchild 1a", indent = 4),
+          TaskSpec("Child 2", indent = 3),
+          TaskSpec("Sibling after", indent = 2),
+          TaskSpec("Sibling child", indent = 3),
+        ),
+      )
+      val persistedTasks = entityAccess
+        .newQuerySync[TaskEntity]()
+        .filter(ModelFields.TaskEntity.documentId === doc.id)
+        .data()
+        .sorted
+      val robotTask = persistedTasks(2)
+
+      val payload = Json.obj("taskId" -> robotTask.id, "includeChildren" -> true).toString()
+      val res = Helpers.await(
+        call(
+          controller.deleteTask(doc.id.toString, testSecret),
+          FakeRequest(POST, s"/externalapi/deletetask/${doc.id}/$testSecret/")
+            .withHeaders("Content-Type" -> "text/plain; charset=utf-8")
+            .withBody(payload),
+        )
+      )
+
+      res.header.status mustEqual OK
+      val body = contentAsString(Future.successful(res))
+      body must startWith("OK\n")
+      body must contain("Deleted 4 tasks.")
+
+      val remaining = entityAccess
+        .newQuerySync[TaskEntity]()
+        .filter(ModelFields.TaskEntity.documentId === doc.id)
+        .data()
+        .sorted
+      remaining.map(_.contentHtml) mustEqual Seq(
+        "Unsorted",
+        "Keep before",
+        "Sibling after",
+        "Sibling child",
+      )
+    }
+
+    "delete only the target task when includeChildren=false" in new WithApplication {
+      implicit val mat = app.materializer
+      val controller = createController(Helpers.stubControllerComponents(), app.environment)
+      val doc = persistTaskSpecs(
+        "TODO",
+        Seq(
+          TaskSpec("Parent", indent = 1),
+          TaskSpec("Child", indent = 2),
+          TaskSpec("Sibling", indent = 1),
+        ),
+      )
+      val persistedTasks = entityAccess
+        .newQuerySync[TaskEntity]()
+        .filter(ModelFields.TaskEntity.documentId === doc.id)
+        .data()
+        .sorted
+      val parentTask = persistedTasks.head
+
+      val payload = Json.obj("taskId" -> parentTask.id, "includeChildren" -> false).toString()
+      val res = Helpers.await(
+        call(
+          controller.deleteTask(doc.id.toString, testSecret),
+          FakeRequest(POST, s"/externalapi/deletetask/${doc.id}/$testSecret/")
+            .withHeaders("Content-Type" -> "application/json")
+            .withBody(payload),
+        )
+      )
+
+      res.header.status mustEqual OK
+      contentAsString(Future.successful(res)) must contain("Deleted 1 tasks.")
+
+      val remaining = entityAccess
+        .newQuerySync[TaskEntity]()
+        .filter(ModelFields.TaskEntity.documentId === doc.id)
+        .data()
+        .sorted
+      remaining.map(_.contentHtml) mustEqual Seq("Child", "Sibling")
+    }
+
+    "return 400 text/plain when task does not exist in document, document does not exist, or body is invalid" in
+      new WithApplication {
+        implicit val mat = app.materializer
+        val controller = createController(Helpers.stubControllerComponents(), app.environment)
+        val doc = persistTaskSpecs("TODO", Seq(TaskSpec("Task in doc", indent = 1)))
+        val otherDoc = persistTaskSpecs("Other", Seq(TaskSpec("Task in other doc", indent = 1)))
+        val otherTask = entityAccess
+          .newQuerySync[TaskEntity]()
+          .filter(ModelFields.TaskEntity.documentId === otherDoc.id)
+          .data()
+          .head
+
+        // Task ID belonging to another document must be rejected
+        val wrongDocRes = Helpers.await(
+          call(
+            controller.deleteTask(doc.id.toString, testSecret),
+            FakeRequest(POST, s"/externalapi/deletetask/${doc.id}/$testSecret/")
+              .withBody(Json.obj("taskId" -> otherTask.id, "includeChildren" -> true).toString()),
+          )
+        )
+        wrongDocRes.header.status mustEqual BAD_REQUEST
+        contentAsString(Future.successful(wrongDocRes)) must contain(
+          s"Could not find task with id=${otherTask.id}"
+        )
+
+        // Non-existent document
+        val missingDocRes = Helpers.await(
+          call(
+            controller.deleteTask("999999", testSecret),
+            FakeRequest(POST, s"/externalapi/deletetask/999999/$testSecret/")
+              .withBody(Json.obj("taskId" -> 123L, "includeChildren" -> true).toString()),
+          )
+        )
+        missingDocRes.header.status mustEqual BAD_REQUEST
+        contentAsString(Future.successful(missingDocRes)) must contain("Could not find entry with id=999999")
+
+        // Missing includeChildren
+        val missingFieldRes = Helpers.await(
+          call(
+            controller.deleteTask(doc.id.toString, testSecret),
+            FakeRequest(POST, s"/externalapi/deletetask/${doc.id}/$testSecret/")
+              .withBody(Json.obj("taskId" -> 123L).toString()),
+          )
+        )
+        missingFieldRes.header.status mustEqual BAD_REQUEST
+        contentAsString(Future.successful(missingFieldRes)) must contain("includeChildren")
+
+        // Invalid JSON
+        val badJsonRes = Helpers.await(
+          call(
+            controller.deleteTask(doc.id.toString, testSecret),
+            FakeRequest(POST, s"/externalapi/deletetask/${doc.id}/$testSecret/")
+              .withBody("not json"),
+          )
+        )
+        badJsonRes.header.status mustEqual BAD_REQUEST
+        contentAsString(Future.successful(badJsonRes)) must contain("valid JSON object")
+      }
+
+    "route POST /externalapi/deletetask/:docId/:secret/ and reject invalid secret" in new WithApplication {
+      implicit val mat = app.materializer
+      val routedRes = route(
+        app,
+        FakeRequest(POST, "/externalapi/deletetask/999999/testsecret/")
+          .withHeaders("Content-Type" -> "text/plain; charset=utf-8")
+          .withTextBody(Json.obj("taskId" -> 123L, "includeChildren" -> true).toString()),
+      ).get
+      status(routedRes) mustEqual BAD_REQUEST
+      contentAsString(routedRes) must contain("Could not find entry with id=999999")
+
+      val controller = createController(Helpers.stubControllerComponents(), app.environment)
+      val doc = persistTaskSpecs("TODO", Seq())
+      Helpers.await(
+        call(
+          controller.deleteTask(doc.id.toString, "wrong-secret"),
+          FakeRequest(POST, s"/externalapi/deletetask/${doc.id}/wrong-secret/")
+            .withBody(Json.obj("taskId" -> 123L, "includeChildren" -> true).toString()),
         )
       ) must throwA[IllegalArgumentException]("Invalid application secret")
     }

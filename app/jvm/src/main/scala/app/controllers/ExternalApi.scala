@@ -27,11 +27,15 @@ import hydro.controllers.helpers.AuthenticatedAction
 import hydro.models.modification.EntityModification
 import play.api.i18n.I18nSupport
 import play.api.i18n.MessagesApi
+import play.api.libs.json.JsObject
+import play.api.libs.json.Json
 import play.api.mvc._
 
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import scala.util.Success
+import scala.util.Try
 import scala.util.control.NonFatal
 
 final class ExternalApi @Inject() (implicit
@@ -128,6 +132,51 @@ final class ExternalApi @Inject() (implicit
           .sorted
 
       Ok(toJson(tasks, normalizeIndentation = false))
+    }
+
+  def deleteTask(
+      documentIdString: String,
+      applicationSecret: String,
+  ) =
+    externalApiJsonAction(applicationSecret) { json =>
+      implicit val user = Users.getOrCreateRobotUser()
+
+      val documentId = documentIdString.toLong
+      val taskId = (json \ "taskId").asOpt[Long].getOrElse {
+        throw new IllegalArgumentException("Missing or invalid 'taskId' (expected integer)")
+      }
+      val includeChildren = (json \ "includeChildren").asOpt[Boolean].getOrElse {
+        throw new IllegalArgumentException("Missing or invalid 'includeChildren' (expected boolean)")
+      }
+
+      // Validate that document exists
+      entityAccess
+        .newQuerySync[DocumentEntity]()
+        .findById(documentId)
+
+      val tasks =
+        entityAccess
+          .newQuerySync[TaskEntity]()
+          .filter(ModelFields.TaskEntity.documentId === documentId)
+          .data()
+          .sorted
+
+      val targetAndBelow = tasks.dropWhile(_.id != taskId)
+      require(targetAndBelow.nonEmpty, s"Could not find task with id=$taskId in document $documentId")
+      val target = targetAndBelow.head
+
+      val tasksToRemove =
+        if (includeChildren) {
+          targetAndBelow.takeWhile(t => t == target || t.indentation > target.indentation)
+        } else {
+          Seq(target)
+        }
+
+      entityAccess.persistEntityModifications(
+        tasksToRemove.map(EntityModification.createRemove(_))
+      )
+
+      Ok(s"OK\n\nDeleted ${tasksToRemove.size} tasks.\n")
     }
 
   def insertTask(
@@ -405,6 +454,23 @@ final class ExternalApi @Inject() (implicit
   }
 
   private def externalApiAction(applicationSecret: String)(block: => Result): Action[AnyContent] = Action {
+    runExternalApiAction(applicationSecret)(block)
+  }
+
+  private def externalApiJsonAction(applicationSecret: String)(
+      block: JsObject => Result
+  ): Action[String] =
+    Action(parse.tolerantText) { request =>
+      runExternalApiAction(applicationSecret) {
+        val jsonObj = Try(Json.parse(request.body)) match {
+          case Success(obj: JsObject) => obj
+          case _                      => throw new IllegalArgumentException("Request body must be a valid JSON object")
+        }
+        block(jsonObj)
+      }
+    }
+
+  private def runExternalApiAction(applicationSecret: String)(block: => Result): Result = {
     hydro.controllers.StandardActions.validateApplicationSecret(applicationSecret)
     try {
       block
@@ -460,6 +526,7 @@ final class ExternalApi @Inject() (implicit
 
 }
 private case class JsonSerializableTask(
+    id: Long,
     contentHtml: String,
     indentation: Int,
     collapsed: Boolean,
@@ -470,6 +537,7 @@ private case class JsonSerializableTask(
 private object JsonSerializableTask {
   def fromTaskEntity(taskEntity: TaskEntity): JsonSerializableTask = {
     JsonSerializableTask(
+      id = taskEntity.id,
       contentHtml = taskEntity.contentHtml,
       indentation = taskEntity.indentation,
       collapsed = taskEntity.collapsed,

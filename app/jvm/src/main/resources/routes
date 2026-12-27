@@ -37,6 +37,8 @@ GET  /externalapi/gettasks/:docId/$parentTag<[^/]+>/:appSecret/  app.controllers
 # Backwards-compatible alias for /externalapi/gettasks/
 GET  /externalapi/gettasksasjson/:docId/$parentTag<[^/]+>/:appSecret/  app.controllers.ExternalApi.getTasks(docId, parentTag, appSecret)
 GET  /externalapi/getalltasks/:docId/:appSecret/  app.controllers.ExternalApi.getAllTasks(docId, appSecret)
+# Deletes a task by ID. JSON body: {"taskId": 123, "includeChildren": true}
+POST /externalapi/deletetask/:docId/:appSecret/  app.controllers.ExternalApi.deleteTask(docId, appSecret)
 GET  /externalapi/regenordertokens/:dryOrWet/:appSecret/  app.controllers.ExternalApi.regenerateOrderTokens(dryOrWet, appSecret)
 GET  /externalapi/processdelayedtasks/:appSecret/  app.controllers.ExternalApi.processDelayedTasks(appSecret)
 
